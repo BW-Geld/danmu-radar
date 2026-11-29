@@ -15,6 +15,7 @@ const analysis = require('./analysis');
 const lexicon = require('./lexicon');
 const vod = require('./vod');
 const douyu = require('./douyu');
+const hl = require('./highlights');
 const library = require('./library');
 const { PRESETS } = require('./affixes');
 const COPY = require('../shared/copy');
@@ -268,14 +269,16 @@ setTimeout(() => {
 }, 20 * 1000).unref();
 setInterval(autoFloods, 60 * 1000).unref();
 
-// 看点：斗鱼只给「最近一场」，所以后台每 15 分钟给在播房间存一次快照；
-// 发现从「在播」变成「下播」时再补拉一次并标记 final（那一场就是全的）。
+// 看点：斗鱼只给「最近一场」，所以后台定期给在播房间存一次快照；
+// 新 hl_id 入库时通过 SSE 通知前端；连续两次观察到非在播才补拉 final。
+const HL_SWEEP_MS = hl.envInt('DANMU_HL_SWEEP_MS', hl.DEFAULT_SWEEP_MS, 5000);
+const HL_CONFIRM_MS = hl.envInt('DANMU_HL_OFFLINE_CONFIRM_MS', hl.DEFAULT_CONFIRM_MS, 1000);
 setTimeout(() => {
   highlightsSweep().catch(() => {});
 }, 90 * 1000).unref();
 setInterval(() => {
   highlightsSweep().catch(() => {});
-}, 15 * 60 * 1000).unref();
+}, HL_SWEEP_MS).unref();
 
 // ---------------------------------------------------------------- SSE
 
@@ -286,57 +289,210 @@ const SSE_MAX_BUFFER = 2 * 1024 * 1024;
 let sseDroppedClients = 0;
 // 看点列表的短期缓存：key=rid，value={ at }
 const hlCache = new Map();
-// 每个房间上一次看到的开播状态，用来判断「刚刚下播」：1=在播、其它=下播
-const hlLive = new Map();
+// 每个房间的看点状态：{ live, offlineSince, finalized, firstSeenAt, lastSeenAt, lastIds, lastShowId }
+const hlState = new Map();
+// 5 秒补跑只对触发 offline 的那个 rid 生效，所以 timer 也按 rid 分开。
+const hlFinalTimers = new Map();
 
 /**
  * 拉一次某房间的看点并落库。斗鱼这个接口永远返回「最近一场」的全部看点，
  * 所以每拉一次就是这份快照；下播时用 final=true 再拉一次收尾。
  */
-async function pullHighlights(rid, { final = false } = {}) {
-  const data = await douyu.fetchHighlights(rid);
+async function pullHighlights(rid, { final = false, finalIds = null } = {}) {
+  const startedAt = Date.now();
+  let data;
+  try {
+    data = await douyu.fetchHighlights(rid);
+  } catch (err) {
+    console.warn(`[看点] 拉取失败 rid=${rid} ${err.message}`);
+    throw err;
+  }
   const list = data && data.list ? data.list : [];
   const showId = data && data.play ? data.play.showId : '';
-  if (list.length) store.saveHighlights(rid, showId, list, { final });
-  else if (final) store.markHighlightsFinal(rid, showId);
+  const ids = list.map((it) => it && it.id).filter(Boolean).map(String);
+  let added = 0;
+  let changed = 0;
+  if (list.length) {
+    const saved = store.saveHighlights(rid, showId, list, { final });
+    added = saved.added;
+    changed = saved.changed;
+    // 当前快照里没有、但本场之前已经见过的 hl_id，也要补上 final。
+    if (final && finalIds && finalIds.size) {
+      store.markHighlightsFinal(rid, { ids: [...finalIds] });
+    }
+  } else if (final) {
+    const marked = store.markHighlightsFinal(rid, { ids: finalIds ? [...finalIds] : [] });
+    if (!marked) {
+      console.warn(`[看点] final 未命中 rid=${rid}${finalIds && finalIds.size ? '' : '（没有本场 hl_id 记录）'}`);
+    }
+  }
   hlCache.set(rid, { at: Date.now() });
-  return { count: list.length, showId };
+  if (added > 0 || changed > 0) {
+    broadcast('highlights', { rid: Number(rid), added, changed, at: Date.now() });
+  }
+  console.log(
+    `[看点] rid=${rid} show=${showId || '-'} count=${list.length} added=${added} changed=${changed} final=${final ? 1 : 0} ${Date.now() - startedAt}ms`
+  );
+  return { count: list.length, showId, added, changed, ids };
 }
 
-/** 后台巡检：在播的定期拉；刚下播的补拉一次并标记收尾 */
+function rememberHighlightIds(state, result) {
+  if (!state.lastIds) state.lastIds = new Set();
+  // showId 变了说明换场，旧场的 hl_id 不能带进本场 final。
+  if (result.showId && state.lastShowId && result.showId !== state.lastShowId) {
+    state.lastIds.clear();
+  }
+  for (const id of result.ids || []) state.lastIds.add(String(id));
+  if (result.showId) state.lastShowId = result.showId;
+}
+
+/** 后台巡检：在播的定期拉；连续两次非在播才收尾。 */
 let highlightsBusy = false;
-async function highlightsSweep() {
+let highlightPending = null; // 'all' | Set<rid>
+
+function queueHighlightSweep(onlyRids) {
+  if (onlyRids && onlyRids.size) {
+    if (highlightPending === 'all') return;
+    if (!highlightPending) highlightPending = new Set();
+    for (const rid of onlyRids) {
+      const id = Number(rid);
+      if (id) highlightPending.add(id);
+    }
+  } else {
+    highlightPending = 'all';
+  }
+}
+
+async function highlightsSweep({ onlyRids = null } = {}) {
   if (highlightsBusy) {
-    console.warn('[维护] 看点巡检跳过：上一轮未完成');
+    queueHighlightSweep(onlyRids);
     return;
   }
   highlightsBusy = true;
+  const only = onlyRids && onlyRids.size ? new Set([...onlyRids].map(Number)) : null;
   const startedAt = Date.now();
+  let rooms = [];
+  let liveN = 0;
+  let offlineN = 0;
+  let failedN = 0;
   try {
-    for (const room of roomList()) {
+    rooms = hl.selectHighlightRooms({
+      collectorRooms: collector.list(),
+      storedRooms: store.listRooms(),
+      includeStored: process.env.DANMU_HL_INCLUDE_STORED === '1',
+      onlyRids: only,
+    });
+    for (const room of rooms) {
       const rid = Number(room.rid);
       if (!rid) continue;
-      let live = 0;
+      let info;
       try {
-        const info = await douyu.fetchRoomInfo(rid);
-        live = Number(info && info.room ? info.room.show_status : 0) === 1 ? 1 : 0;
-      } catch {
+        info = await douyu.fetchRoomInfo(rid);
+      } catch (err) {
+        failedN++;
+        console.warn(`[看点] 巡检房间信息失败 rid=${rid} ${err.message}`);
         continue;
       }
-      const before = hlLive.get(rid);
-      hlLive.set(rid, live);
-      try {
-        if (live) await pullHighlights(rid);
-        else if (before === 1) await pullHighlights(rid, { final: true });
-      } catch {
-        /* 网络抖动忽略，下一轮再来 */
+      const live = hl.roomIsLive(info);
+      const prev = hlState.get(rid);
+      const obs = hl.observeRoom(prev, live, Date.now(), HL_CONFIRM_MS);
+      const state = obs.state;
+      state.lastIds = prev && prev.lastIds ? prev.lastIds : new Set();
+      state.lastShowId = prev && prev.lastShowId ? prev.lastShowId : '';
+      hlState.set(rid, state);
+      if (!prev || prev.live !== live) {
+        console.log(`[看点] 巡检 rid=${rid} live=${live}`);
+      }
+
+      if (live) {
+        liveN++;
+        try {
+          const result = await pullHighlights(rid);
+          rememberHighlightIds(state, result);
+        } catch {
+          /* 网络抖动忽略，下一轮再来 */
+        }
+      } else {
+        offlineN++;
+        if (obs.final) {
+          try {
+            const result = await pullHighlights(rid, {
+              final: true,
+              finalIds: new Set(state.lastIds || []),
+            });
+            rememberHighlightIds(state, result);
+            hl.markFinalized(state);
+            state.lastIds.clear();
+            state.lastShowId = '';
+          } catch {
+            state.finalized = false;
+          }
+        }
       }
     }
   } finally {
     highlightsBusy = false;
     const ms = Date.now() - startedAt;
-    if (ms >= 5000) console.log(`[维护] 看点巡检耗时 ${ms}ms`);
+    console.log(
+      `[看点] 巡检 ${rooms.length} 房间 live=${liveN} offline=${offlineN}` +
+        `${failedN ? ` failed=${failedN}` : ''} ${ms}ms`
+    );
+    const pending = highlightPending;
+    highlightPending = null;
+    if (pending) {
+      setImmediate(() => {
+        highlightsSweep({ onlyRids: pending === 'all' ? null : pending }).catch(() => {});
+      });
+    }
   }
+}
+
+/** 停止/删除房间时补一次 final：只有「上次观察在播、现在不在播」才标。 */
+async function finalizeRoomOnLeave(rid) {
+  const id = Number(rid);
+  const state = hlState.get(id);
+  if (!id || !state || state.live !== 1) return;
+  try {
+    const info = await douyu.fetchRoomInfo(id);
+    if (hl.roomIsLive(info)) {
+      console.log(`[看点] 停止/删除 rid=${id} 仍在播，不标 final`);
+      return;
+    }
+    const result = await pullHighlights(id, {
+      final: true,
+      finalIds: new Set(state.lastIds || []),
+    });
+    rememberHighlightIds(state, result);
+    hl.markFinalized(state);
+    state.live = 0;
+    state.lastIds.clear();
+    state.lastShowId = '';
+    console.log(`[看点] 停止/删除 rid=${id} 已收尾 count=${result.count}`);
+  } catch (err) {
+    console.warn(`[看点] 停止/删除收尾失败 rid=${id} ${err.message}`);
+  }
+}
+
+function scheduleHlFinal(rid) {
+  const id = Number(rid);
+  if (!id) return;
+  const state = hlState.get(id);
+  if (!state || state.live !== 1) return;
+  const old = hlFinalTimers.get(id);
+  if (old) clearTimeout(old);
+  const timer = setTimeout(() => {
+    hlFinalTimers.delete(id);
+    highlightsSweep({ onlyRids: new Set([id]) }).catch(() => {});
+  }, 5000);
+  timer.unref();
+  hlFinalTimers.set(id, timer);
+}
+
+function cancelHlFinal(rid) {
+  const id = Number(rid);
+  const timer = hlFinalTimers.get(id);
+  if (timer) clearTimeout(timer);
+  hlFinalTimers.delete(id);
 }
 // 关窗口即停采集：只要界面连过、又全部断开，就开始倒计时
 let uiAttached = false;
@@ -459,7 +615,17 @@ collector.on('messages', (rows) => {
 });
 
 collector.on('rooms', () => broadcast('rooms', roomListFull()));
-collector.on('status', (st) => broadcast('status', st));
+collector.on('status', (st) => {
+  broadcast('status', st);
+  if (!st) return;
+  const rid = Number(st.rid);
+  if (st.state === 'offline') {
+    // 只在上一轮巡检确认「在播」时补跑；只扫这个 rid，不重扫全量。
+    scheduleHlFinal(rid);
+  } else if (st.state === 'online') {
+    cancelHlFinal(rid);
+  }
+});
 collector.on('overflow', (info) => {
   console.warn(`[采集] 落库缓冲已满，丢弃最老 ${info.dropped} 条（累计 ${info.total} 条）`);
   broadcast('overflow', info);
@@ -759,6 +925,7 @@ async function handleApi(req, res, url) {
   if (roomMatch) {
     const rid = Number(roomMatch[1]);
     if (req.method === 'DELETE') {
+      await finalizeRoomOnLeave(rid);
       collector.stop(rid);
       // forget=1 是真的删数据：只删 rooms 行会留下孤儿弹幕，
       // 然后被「仅历史」兜底重新显示出来（用户看到的就是「删了又回来」）。
@@ -774,6 +941,7 @@ async function handleApi(req, res, url) {
     if (req.method === 'POST') {
       const body = await readBody(req);
       if (body.action === 'stop') {
+        await finalizeRoomOnLeave(rid);
         collector.stop(rid);
         return json(res, 200, { ok: true, rooms: roomListFull() });
       }

@@ -27,7 +27,9 @@ const DB_PATH = process.env.DANMU_DB || path.join(DATA_DIR, 'danmaku.db');
  * 比「匿名包和实名包对不上、同一条算两次」轻得多。
  */
 function messageKey(r) {
-  const raw = `${r.rid}|${r.cst}|${r.kind || 'chat'}|${r.txt}|${r.gfid || ''}`;
+  // cstRaw 只给被时钟钳制过的消息用：入库时间仍是钳制后的 cst，
+  // 但补发重放的指纹必须和第一次到达时一致。
+  const raw = `${r.rid}|${r.cstRaw != null ? r.cstRaw : r.cst}|${r.kind || 'chat'}|${r.txt}|${r.gfid || ''}`;
   return crypto.createHash('sha1').update(raw).digest('base64url').slice(0, 22);
 }
 
@@ -1407,8 +1409,11 @@ class Store {
   // ---- 本场看点（斗鱼 AI 高光）----
   // 接口只给「最近一场」，所以这里把每次拉到的都落库，从而攒出历史。
   saveHighlights(rid, showId, list, { final = false } = {}) {
-    if (!rid || !Array.isArray(list) || !list.length) return 0;
+    if (!rid || !Array.isArray(list) || !list.length) return { added: 0, changed: 0 };
     const now = Date.now();
+    const getStmt = this.db.prepare(
+      'SELECT title, summary, descr, show_id, final FROM highlights WHERE rid = ? AND hl_id = ?'
+    );
     const ins = this.db.prepare(
       `INSERT INTO highlights
          (rid, hl_id, show_id, title, summary, descr, start_ms, end_ms, heat, final, first_seen, last_seen)
@@ -1424,32 +1429,77 @@ class Store {
          final     = MAX(highlights.final, excluded.final),
          last_seen = excluded.last_seen`
     );
+    let added = 0;
+    let changed = 0;
     this.db.exec('BEGIN');
     try {
       for (const it of list) {
         if (!it || !it.id || !it.start) continue;
+        const hlId = String(it.id);
+        const title = String(it.title || '');
+        const summary = String(it.summary || '');
+        const descr = String(it.desc || '');
+        const sid = String(showId || '');
+        const before = getStmt.get(Number(rid), hlId);
         ins.run(
-          Number(rid), String(it.id), String(showId || ''),
-          String(it.title || ''), String(it.summary || ''), String(it.desc || ''),
+          Number(rid), hlId, sid,
+          title, summary, descr,
           Number(it.start), Number(it.end || 0), Number(it.heat || 0),
           final ? 1 : 0, now, now
         );
+        if (!before) {
+          added++;
+          continue;
+        }
+        // heat/end_ms 每轮都会变，不当作“内容更新”，否则每 3 分钟广播一次。
+        if (
+          before.title !== title ||
+          before.summary !== summary ||
+          before.descr !== descr ||
+          String(before.show_id || '') !== sid ||
+          (final && Number(before.final) === 0)
+        ) {
+          changed++;
+        }
       }
       this.db.exec('COMMIT');
     } catch (e) {
       this.db.exec('ROLLBACK');
       throw e;
     }
-    return list.length;
+    return { added, changed };
   }
 
-  // 下播时补拉一次，把这场标记为「已收尾、数据是全的」
-  markHighlightsFinal(rid, showId) {
+  // 下播时补拉一次，把这场标记为「已收尾、数据是全的」。
+  // 优先按本轮快照里出现过的 hl_id 限定；没有 ids 时才退回 showId / 当天窗口，
+  // 绝不按 rid 全量更新（同 rid 可能有其它场次）。
+  markHighlightsFinal(rid, { ids = null, showId = '', fromMs = 0 } = {}) {
     if (!rid) return 0;
-    const r = showId
-      ? this.db.prepare('UPDATE highlights SET final = 1 WHERE rid = ? AND show_id = ?').run(Number(rid), String(showId))
-      : this.db.prepare('UPDATE highlights SET final = 1 WHERE rid = ?').run(Number(rid));
-    return r.changes || 0;
+    if (Array.isArray(ids) && ids.length) {
+      const stmt = this.db.prepare('UPDATE highlights SET final = 1 WHERE rid = ? AND hl_id = ?');
+      let changes = 0;
+      this.db.exec('BEGIN');
+      try {
+        for (const id of new Set(ids.map(String))) {
+          changes += Number(stmt.run(Number(rid), id).changes) || 0;
+        }
+        this.db.exec('COMMIT');
+      } catch (e) {
+        this.db.exec('ROLLBACK');
+        throw e;
+      }
+      return changes;
+    }
+    const sid = String(showId || '');
+    if (sid) {
+      return Number(this.db.prepare('UPDATE highlights SET final = 1 WHERE rid = ? AND show_id = ?')
+        .run(Number(rid), sid).changes) || 0;
+    }
+    if (fromMs > 0) {
+      return Number(this.db.prepare('UPDATE highlights SET final = 1 WHERE rid = ? AND start_ms >= ?')
+        .run(Number(rid), Number(fromMs)).changes) || 0;
+    }
+    return 0;
   }
 
   // 某天某房间的看点（按开始时间倒序，最新在上）

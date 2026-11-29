@@ -16,6 +16,7 @@ const WS_LOG_FILE = path.join(__dirname, '..', 'data', 'ws-unknown.log');
 
 const HOST = 'danmuproxy.douyu.com';
 const PORTS = [8501, 8502, 8503, 8504, 8505, 8506];
+const FUTURE_CST_TOLERANCE_MS = 10 * 1000;
 const UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36';
 
@@ -31,26 +32,33 @@ function extractRoomKey(input) {
 }
 
 async function fetchRoomInfo(input) {
-  const key = extractRoomKey(input);
-  let room = await betardRoom(key);
+  try {
+    const key = extractRoomKey(input);
+    let room = await betardRoom(key);
 
-  // 短号/别名（比如 6657）betard 会直接返回房间页 HTML，拿不到 JSON。
-  // 这时退一步去房间页里扒真正的 room_id，再用它查一次。
-  if (!room) {
-    const rid = await roomIdFromPage(key);
-    if (rid) room = await betardRoom(String(rid));
+    // 短号/别名（比如 6657）betard 会直接返回房间页 HTML，拿不到 JSON。
+    // 这时退一步去房间页里扒真正的 room_id，再用它查一次。
+    if (!room) {
+      const rid = await roomIdFromPage(key);
+      if (rid) room = await betardRoom(String(rid));
+    }
+    if (!room || !room.room_id) throw new Error(`未找到房间：${input}`);
+
+    return {
+      rid: Number(room.room_id),
+      name: room.room_name || String(room.room_id),
+      owner: room.nickname || '',
+      ownerUid: String(room.owner_uid || ''),
+      avatar: (room.avatar && (room.avatar.big || room.avatar.middle)) || '',
+      cate: String(room.cate_id || ''),
+      status: Number(room.show_status || 0) === 1 ? 'live' : 'offline',
+    };
+  } catch (err) {
+    if (err && (err.name === 'TimeoutError' || err.name === 'AbortError')) {
+      throw new Error('房间信息请求超时，稍后重试');
+    }
+    throw err;
   }
-  if (!room || !room.room_id) throw new Error(`未找到房间：${input}`);
-
-  return {
-    rid: Number(room.room_id),
-    name: room.room_name || String(room.room_id),
-    owner: room.nickname || '',
-    ownerUid: String(room.owner_uid || ''),
-    avatar: (room.avatar && (room.avatar.big || room.avatar.middle)) || '',
-    cate: String(room.cate_id || ''),
-    status: Number(room.show_status || 0) === 1 ? 'live' : 'offline',
-  };
 }
 
 /** betard 接口：正常返回 { room: {...} }，短号会返回 HTML，此时返回 null */
@@ -61,6 +69,7 @@ async function betardRoom(key) {
       Referer: 'https://www.douyu.com/',
       Accept: 'application/json, text/plain, */*',
     },
+    signal: AbortSignal.timeout(5000),
   });
   if (!res.ok) throw new Error(`房间信息请求失败（HTTP ${res.status}）`);
   const body = await res.text();
@@ -77,6 +86,7 @@ async function betardRoom(key) {
 async function roomIdFromPage(key) {
   const res = await fetch(`https://www.douyu.com/${encodeURIComponent(key)}`, {
     headers: { 'User-Agent': UA, Referer: 'https://www.douyu.com/' },
+    signal: AbortSignal.timeout(5000),
   });
   if (!res.ok) return 0;
   const html = await res.text();
@@ -103,6 +113,21 @@ function toMs(v) {
   const n = Number(s);
   if (!n) return Date.now();
   return n > 1e12 ? n : n * 1000;
+}
+
+/**
+ * 未来时间戳钳制：斗鱼偶尔把发送端时钟（而不是服务器时间）带下来，
+ * 个别用户本机快几分钟，消息就会显示成“还没到点”。超过容忍线的，
+ * 按到达时间入库，保证展示、last、检索和时间线一致。
+ */
+function applyCst(raw, now = Date.now()) {
+  const cst = toMs(raw);
+  const ahead = cst - now;
+  return {
+    cst: ahead > FUTURE_CST_TOLERANCE_MS ? now : cst,
+    rawCst: cst,
+    ahead,
+  };
 }
 
 class DanmuClient extends EventEmitter {
@@ -183,7 +208,13 @@ class DanmuClient extends EventEmitter {
       switch (m.type) {
         case 'chatmsg': {
           this.stats.chats++;
-          const cst = toMs(m.cst);
+          const { cst, rawCst, ahead } = applyCst(m.cst);
+          if (ahead > FUTURE_CST_TOLERANCE_MS) {
+            this.stats.futureCst = (this.stats.futureCst || 0) + 1;
+            if (this.stats.futureCst === 1) {
+              this.log(`收到比本机快 ${Math.round(ahead / 1000)}s 的弹幕，按到达时间入库`);
+            }
+          }
           // 水位倒流说明服务端在回放旧消息（重连补发）。补发是否重打时间戳，
           // 决定了数据库里的指纹去重能不能命中——这个计数就是判断依据。
           if (cst < this.maxCst - 3000) {
@@ -200,6 +231,8 @@ class DanmuClient extends EventEmitter {
             nn: m.nn || '',
             txt: m.txt || '',
             cst,
+            // 只给被钳制的消息带原始时间：入库仍用 cst，补发重放靠它命中同一个 hkey。
+            cstRaw: ahead > FUTURE_CST_TOLERANCE_MS ? rawCst : undefined,
             level: Number(m.level) || 0,
             bnn: m.bnn || '',
             bl: Number(m.bl) || 0,
@@ -341,4 +374,4 @@ async function fetchHighlights(rid) {
   };
 }
 
-module.exports = { fetchRoomInfo, fetchHighlights, DanmuClient, PORTS, HOST, toMs };
+module.exports = { fetchRoomInfo, fetchHighlights, DanmuClient, PORTS, HOST, toMs, applyCst };
