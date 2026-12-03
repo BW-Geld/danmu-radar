@@ -224,6 +224,20 @@ es.addEventListener('favorites', () => {
 es.addEventListener('prefs', () => {
   loadPrefs().catch(() => {});
 });
+// 后台拉到新看点了：只在“今天 + 当前房间”的时间线里静默刷新，别打断别的页
+es.addEventListener('highlights', (e) => {
+  let d = {};
+  try {
+    d = JSON.parse(e.data);
+  } catch {
+    /* ignore */
+  }
+  if (state.tab !== 'timeline') return;
+  const selRid = String($('#t-rid').value || '');
+  if (selRid && selRid !== String(d.rid)) return;
+  if ($('#t-date').value !== fmtDate(Date.now())) return;
+  loadHighlights().catch(() => {});
+});
 es.addEventListener('overflow', (e) => {
   let d = {};
   try {
@@ -2449,6 +2463,7 @@ async function loadSettings() {
     }
     for (const [k, v] of rows) info.append(h('dt', null, k), h('dd', null, v));
     syncRetentionUI(s.runtime ? s.runtime.retentionDays : 90);
+    initPruneUI();
     renderSetRooms();
     loadVod();
     loadUISettings();
@@ -2988,6 +3003,217 @@ $('#set-shutdown').addEventListener('click', async () => {
 
 // 关窗口不拦：浏览器的确认框文案改不了（只会说「你所做的更改可能未保存」），
 // 而且和「宽限期」重复确认。改成关窗口直接放行，靠宽限期 + 顶部常驻提示兜底。
+
+// ------------------------------------------------------------ 按日期清理
+const pruneUI = { pv: null, running: false, cancelRequested: false };
+
+function ymd(d) {
+  const p = (x) => String(x).padStart(2, '0');
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
+}
+
+function fillPruneRooms() {
+  const sel = $('#prune-rid');
+  if (!sel) return;
+  const old = sel.value;
+  sel.textContent = '';
+  sel.append(new Option(COPY.MAINT.allRooms, ''));
+  for (const r of state.rooms) {
+    sel.append(new Option(`${r.name || r.rid}（#${r.rid}）`, String(r.rid)));
+  }
+  if ([...sel.options].some((o) => o.value === old)) sel.value = old;
+}
+
+function initPruneUI() {
+  const title = $('#prune-title');
+  if (title) title.textContent = COPY.MAINT.rangeTitle;
+  const from = $('#prune-from');
+  const to = $('#prune-to');
+  if (from && !from.value) {
+    const d = new Date();
+    d.setDate(d.getDate() - 7);
+    from.value = ymd(d);
+  }
+  if (to && !to.value) to.value = ymd(new Date());
+  const btn = $('#prune-preview');
+  if (btn) btn.textContent = COPY.MAINT.preview;
+  const cancel = $('#prune-cancel');
+  if (cancel) cancel.textContent = COPY.MAINT.cancel;
+  const rid = $('#prune-rid');
+  if (rid) {
+    const first = rid.options.length ? null : new Option(COPY.MAINT.allRooms, '');
+    if (first) rid.append(first);
+  }
+  fillPruneRooms();
+}
+
+function clearPrunePanel() {
+  const panel = $('#prune-panel');
+  if (panel) panel.textContent = '';
+  const prog = $('#prune-progress');
+  if (prog) prog.textContent = '';
+  const choices = $('#prune-choices');
+  if (choices) choices.hidden = true;
+  const cancel = $('#prune-cancel');
+  if (cancel) cancel.hidden = true;
+}
+
+function renderPrunePreview(d) {
+  const panel = $('#prune-panel');
+  if (!panel) return;
+  panel.textContent = '';
+  if (!d.total) {
+    panel.append(h('div', 'prune-summary', COPY.MAINT.noRows));
+    const checks = $('#prune-choices');
+    if (checks) checks.hidden = true;
+    return;
+  }
+  const sum = h('div', 'prune-summary');
+  sum.append(
+    h('div', null, COPY.fill(COPY.MAINT.total, { n: fmtNum(d.total) })),
+    h(
+      'div',
+      null,
+      `${COPY.fill(COPY.MAINT.days, { n: fmtNum(d.days.length) })} · ${COPY.fill(COPY.MAINT.size, {
+        size: fmtBytes(d.sizeEstimate || 0),
+      })}`
+    )
+  );
+  panel.append(sum);
+  if (d.toCapped) {
+    panel.append(
+      h('div', 'hint', COPY.fill(COPY.MAINT.toNow, { time: new Date(d.to).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' }) }))
+    );
+  }
+
+  const days = h('div', 'prune-days');
+  for (const x of (d.days || []).slice(0, 31)) {
+    days.append(h('div', null, `${x.day} · ${fmtNum(x.n)} 条`));
+  }
+  if ((d.days || []).length > 31) days.append(h('div', null, COPY.MAINT.moreDays));
+  panel.append(days);
+
+  const checks = $('#prune-choices');
+  if (!checks) return;
+  $('#prune-dupes-text').textContent = COPY.MAINT.dupes;
+  $('#prune-highlights-text').textContent = COPY.MAINT.highlights;
+  $('#prune-backup-text').textContent = COPY.MAINT.backup;
+  $('#prune-dupes').checked = true;
+  $('#prune-highlights').checked = false;
+  $('#prune-backup').checked = Boolean(d.backupSuggested);
+  checks.hidden = false;
+  panel.append(h('div', 'hint', COPY.MAINT.backupHint));
+
+  const actions = h('div', 'prune-actions');
+  const confirm = h('button', 'btn danger', COPY.MAINT.confirm);
+  confirm.addEventListener('click', () => runPrune());
+  actions.append(confirm);
+  panel.append(actions);
+}
+
+async function previewPrune() {
+  const from = $('#prune-from').value;
+  const to = $('#prune-to').value;
+  const rid = $('#prune-rid').value;
+  if (!from || !to) {
+    toast(COPY.MAINT.selectDates, true);
+    return;
+  }
+  const btn = $('#prune-preview');
+  const old = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = COPY.MAINT.previewing;
+  try {
+    const d = await api(
+      `/api/prune/preview?from=${encodeURIComponent(from)}&to=${encodeURIComponent(to)}&rid=${encodeURIComponent(rid)}`
+    );
+    pruneUI.pv = d;
+    renderPrunePreview(d);
+  } catch (err) {
+    toast(err.message, true);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = old;
+  }
+}
+
+async function runPrune() {
+  const d = pruneUI.pv;
+  if (!d || !d.total) return;
+  if (!confirm(COPY.fill(COPY.MAINT.confirmText, { n: fmtNum(d.total) }))) return;
+  pruneUI.running = true;
+  pruneUI.cancelRequested = false;
+  const cancelBtn = $('#prune-cancel');
+  if (cancelBtn) {
+    cancelBtn.hidden = false;
+    cancelBtn.disabled = false;
+  }
+  const removeDupes = !!$('#prune-dupes')?.checked;
+  const removeHighlights = !!$('#prune-highlights')?.checked;
+  const backup = !!$('#prune-backup')?.checked;
+  const panel = $('#prune-panel');
+  if (panel) panel.textContent = '';
+  try {
+    const out = await api('/api/prune/range', {
+      method: 'POST',
+      body: JSON.stringify({
+        from: d.fromDay,
+        to: d.toDay,
+        rid: d.rid || 0,
+        token: d.token,
+        removeDupes,
+        removeHighlights,
+        backup,
+      }),
+    });
+    toast(out.stopped ? COPY.fill(COPY.MAINT.cancelled, { n: fmtNum(out.removed) }) : COPY.fill(COPY.MAINT.done, { n: fmtNum(out.removed) }));
+    pruneUI.pv = null;
+    clearPrunePanel();
+    loadSettings();
+    refreshStats();
+  } catch (err) {
+    toast(COPY.fill(COPY.MAINT.failed, { msg: err.message }), true, 8000);
+  } finally {
+    pruneUI.running = false;
+    if (cancelBtn) cancelBtn.hidden = true;
+    const prog = $('#prune-progress');
+    if (prog) prog.textContent = '';
+  }
+}
+
+async function cancelPrune() {
+  if (!pruneUI.running || pruneUI.cancelRequested) return;
+  pruneUI.cancelRequested = true;
+  const btn = $('#prune-cancel');
+  if (btn) btn.disabled = true;
+  try {
+    await api('/api/prune/cancel', { method: 'POST', body: '{}' });
+    toast(COPY.MAINT.cancelled.replace('{n}', '…'));
+  } catch (err) {
+    toast(err.message, true);
+  }
+}
+
+$('#prune-preview')?.addEventListener('click', previewPrune);
+$('#prune-cancel')?.addEventListener('click', cancelPrune);
+
+es.addEventListener('pruneprogress', (e) => {
+  let d = {};
+  try {
+    d = JSON.parse(e.data);
+  } catch {
+    return;
+  }
+  const prog = $('#prune-progress');
+  if (!prog) return;
+  if (d.phase === 'backup') prog.textContent = COPY.MAINT.backupRunning;
+  else if (d.phase === 'backup-done') prog.textContent = COPY.fill(COPY.MAINT.backupDone, { size: fmtBytes(d.bytes || 0) });
+  else if (d.phase === 'messages') {
+    prog.textContent = COPY.fill(COPY.MAINT.removing, { n: fmtNum(d.done || 0) });
+  } else if (d.phase === 'dupes') prog.textContent = COPY.fill(COPY.MAINT.dupesRunning, { n: fmtNum(d.done || 0) });
+  else if (d.phase === 'flood') prog.textContent = COPY.MAINT.floodRunning;
+  else if (d.phase === 'error') prog.textContent = COPY.fill(COPY.MAINT.failed, { msg: d.message || '' });
+});
 
 // 「永久保留」：勾上就不再自动清理（retentionDays = 0）
 function syncRetentionUI(days) {

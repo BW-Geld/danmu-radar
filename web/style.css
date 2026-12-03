@@ -119,6 +119,21 @@ main { padding: 16px 20px 40px; max-width: 1600px; margin: 0 auto; }
 .hint strong { color: var(--text); font-weight: 600; }
 .hint.warn strong { color: var(--warn); }
 
+/* 按日期清理 */
+.prune-box { margin-top: 16px; border-top: 1px solid var(--line); padding-top: 14px; }
+.prune-box .row-inline { flex-wrap: wrap; }
+.prune-box h3 { margin: 0 0 2px; font-size: 13px; color: var(--text); }
+#prune-from, #prune-to { width: 160px; }
+#prune-rid { width: 180px; }
+#prune-panel { margin-top: 10px; }
+#prune-panel:empty { display: none; }
+.prune-summary { color: var(--text); font-size: 12px; line-height: 1.8; }
+.prune-days { color: var(--muted); font-size: 11px; line-height: 1.7; max-height: 86px; overflow: auto; }
+.prune-checks { display: flex; flex-wrap: wrap; gap: 10px 18px; margin-top: 8px; font-size: 12px; }
+.prune-checks[hidden] { display: none; }
+.prune-checks label { display: inline-flex; align-items: center; gap: 5px; color: var(--muted); }
+.prune-actions { display: flex; align-items: center; gap: 8px; margin-top: 10px; }
+
 .btn {
   padding: 7px 14px;
   border: 1px solid var(--line);

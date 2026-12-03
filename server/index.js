@@ -7,6 +7,8 @@ const { once } = require('node:events');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const crypto = require('node:crypto');
+const { Worker } = require('node:worker_threads');
 
 const { Store } = require('./db');
 const { Collector } = require('./collector');
@@ -149,13 +151,28 @@ loadUserLexicon();
 let RETENTION_DAYS = Number(process.env.DANMU_RETENTION || store.metaGet('retentionDays') || 90);
 if (!Number.isFinite(RETENTION_DAYS) || RETENTION_DAYS < 0) RETENTION_DAYS = 90;
 
-let pruneBusy = false;
+// 所有会搬动/删除大量数据的任务共用一把锁：自动清理、日期清理、库包导入导出、
+// 弹幕潮重建。固定「先拿锁、再做」的顺序，锁内不再嵌套另一把维护锁。
+let maintenanceBusy = null;
+function beginMaintenance(kind) {
+  if (maintenanceBusy) return false;
+  maintenanceBusy = { kind, startedAt: Date.now() };
+  return true;
+}
+function endMaintenance() {
+  maintenanceBusy = null;
+}
+function maintenanceError() {
+  return maintenanceBusy
+    ? `维护任务进行中（${maintenanceBusy.kind}），请稍后再试`
+    : '维护任务进行中，请稍后再试';
+}
+
 async function autoPrune() {
-  if (pruneBusy) {
-    console.warn('[维护] 自动清理跳过：上一轮未完成');
+  if (!beginMaintenance('auto-prune')) {
+    console.warn('[维护] 自动清理跳过：其他维护任务未完成');
     return;
   }
-  pruneBusy = true;
   const startedAt = Date.now();
   try {
     if (RETENTION_DAYS <= 0) {
@@ -172,7 +189,7 @@ async function autoPrune() {
   } catch (err) {
     console.warn(`[维护] 自动清理失败：${err.message}`);
   } finally {
-    pruneBusy = false;
+    endMaintenance();
     const ms = Date.now() - startedAt;
     if (ms >= 1000) console.log(`[维护] 自动清理耗时 ${ms}ms`);
   }
@@ -245,6 +262,10 @@ function backfillDerived() {
 
 let floodBusy = false;
 function autoFloods() {
+  if (maintenanceBusy) {
+    console.warn(`[维护] 弹幕潮重建跳过：${maintenanceBusy.kind} 进行中`);
+    return;
+  }
   if (floodBusy) {
     console.warn('[维护] 弹幕潮重建跳过：上一轮未完成');
     return;
@@ -665,6 +686,110 @@ function stamp() {
   return `${d.getFullYear()}${p2(d.getMonth() + 1)}${p2(d.getDate())}-${p2(d.getHours())}${p2(d.getMinutes())}`;
 }
 
+// ---------------------------------------------------------------- 按日期清理
+const prunePreviews = new Map();
+let pruneJob = null;
+
+/** 严格解析 YYYY-MM-DD，避免 dayRange 把 2026-02-31 静默滚到 3 月。 */
+function parseDayStrict(input) {
+  const s = String(input || '');
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(s)) throw new Error('日期格式应为 YYYY-MM-DD');
+  const r = dayRange(s);
+  if (r.date !== s) throw new Error(`日期不存在：${s}`);
+  return r;
+}
+
+function pruneRangeFromQuery(q) {
+  const fromDay = parseDayStrict(q.get('from'));
+  const toDay = parseDayStrict(q.get('to'));
+  const from = fromDay.from;
+  const rawTo = toDay.to - 1;
+  // 「含今天」不能封到未来 23:59:59，否则预览和执行之间新到的弹幕会一直让 token 失效。
+  const to = Math.min(rawTo, Date.now());
+  if (from > to) throw new Error('开始日期不能晚于结束日期');
+  const rid = Number(q.get('rid')) || 0;
+  if (rid < 0) throw new Error('房间号不合法');
+  return { from, to, fromDay: fromDay.date, toDay: toDay.date, toCapped: to < rawTo, rid };
+}
+
+function pruneToken(preview) {
+  const token = crypto.randomBytes(12).toString('hex');
+  prunePreviews.set(token, { ...preview, at: Date.now() });
+  while (prunePreviews.size > 20) {
+    prunePreviews.delete(prunePreviews.keys().next().value);
+  }
+  return token;
+}
+
+async function backupBeforePrune() {
+  const base = stamp();
+  let dir = path.join(ROOT, '.dbbackup', base);
+  for (let i = 2; fs.existsSync(dir); i++) dir = path.join(ROOT, '.dbbackup', `${base}-${i}`);
+  fs.mkdirSync(dir, { recursive: true });
+  const dest = path.join(dir, 'danmaku.db');
+  if (fs.existsSync(dest)) throw new Error('备份文件已存在：' + dest);
+  try {
+    const bytes = await new Promise((resolve, reject) => {
+      const worker = new Worker(path.join(__dirname, 'backup-worker.js'), {
+        workerData: { dbPath: store.path, dest },
+      });
+      let settled = false;
+      worker.once('message', (msg) => {
+        if (settled) return;
+        settled = true;
+        if (msg && msg.ok) resolve(Number(msg.bytes) || 0);
+        else reject(new Error((msg && msg.error) || '备份失败'));
+      });
+      worker.once('error', (err) => {
+        if (settled) return;
+        settled = true;
+        reject(err);
+      });
+      worker.once('exit', (code) => {
+        if (settled) return;
+        settled = true;
+        reject(new Error('备份进程退出，code=' + code));
+      });
+    });
+    pruneDbBackups(dir);
+    return { path: dest, bytes };
+  } catch (err) {
+    try {
+      fs.rmSync(dir, { recursive: true, force: true });
+    } catch {
+      /* ignore */
+    }
+    throw err;
+  }
+}
+
+/** 只清理本程序自动生成的「时间戳目录 + danmaku.db」，不动 recycle.db/未知目录。 */
+function pruneDbBackups(currentDir) {
+  const keep = Math.max(0, Number(process.env.DANMU_DBBACKUP_KEEP) || 0);
+  if (!keep) return; // 默认不自动删备份：与 AGENTS「.dbbackup 只增」一致，需要保留策略时显式设环境变量
+  const root = path.join(ROOT, '.dbbackup');
+  let names = [];
+  try {
+    names = fs
+      .readdirSync(root, { withFileTypes: true })
+      .filter((d) => d.isDirectory() && /^\d{8}-\d{4}(-\d+)?$/.test(d.name))
+      .filter((d) => fs.existsSync(path.join(root, d.name, 'danmaku.db')))
+      .map((d) => d.name)
+      .sort();
+  } catch {
+    return;
+  }
+  for (const name of names.slice(0, Math.max(0, names.length - keep))) {
+    if (path.join(root, name) === currentDir) continue;
+    try {
+      fs.rmSync(path.join(root, name), { recursive: true, force: true });
+      console.log(`[清理] 删除旧数据库备份 ${name}（保留最近 ${keep} 份）`);
+    } catch (err) {
+      console.warn(`[清理] 旧备份 ${name} 删除失败：${err.message}`);
+    }
+  }
+}
+
 /** 加 BOM，Excel 直接双击打开中文不乱码 */
 async function sendCsv(res, filename, rows) {
   res.writeHead(200, {
@@ -1035,9 +1160,9 @@ async function handleApi(req, res, url) {
       date: day ? day.date : null,
       from: win.from,
       to: win.to,
-      users: store.topSenders(win),
+      users: allTime && !rid ? await store.topSendersAsync(win) : store.topSenders(win),
       // 只有「全部时段 + 全部房间」走内存索引；标出发言数的截至时间，避免误以为是实时值。
-      usersAsOf: allTime && !rid ? store.userIndexAsOf() : null,
+      usersAsOf: allTime && !rid ? store.userIndexAsOf() || null : null,
       // 今天的榜本身很快，不缓存；全部/指定日期缓存 60 秒，刷新按钮用 fresh=1 绕过。
       phrases: store.topPlusOne({ ...win, cache: !day, fresh }),
     });
@@ -1236,7 +1361,7 @@ async function handleApi(req, res, url) {
     if (lim < 0) lim = 15;
     if (lim === 0 && !kw) lim = 15;
     if (lim > 1000) lim = 1000;
-    return json(res, 200, { ok: true, users: store.findUsers(kw, lim) });
+    return json(res, 200, { ok: true, users: await store.findUsersAsync(kw, lim) });
   }
 
   const userMatch = p.match(/^\/users\/([^/]+)$/);
@@ -1331,18 +1456,213 @@ async function handleApi(req, res, url) {
     return json(res, 200, { ok: true, rows });
   }
 
+  // ---------------- 按日期清理 ----------------
+  // 预览只读，不拿维护锁；真正删除前重新计数并核对 token，避免预览后数据变了。
+  if (p === '/prune/preview' && req.method === 'GET') {
+    try {
+      const r = pruneRangeFromQuery(q);
+      const pv = store.previewRange({ from: r.from, to: r.to, rid: r.rid });
+      // 删到当前时刻（或今天）才需要重建尾部弹幕潮；历史中间段只删重叠事件。
+      const floodMode = r.to >= Date.now() - 3600000 ? 'tail' : 'overlap';
+      const token = pruneToken({
+        from: r.from,
+        to: r.to,
+        fromDay: r.fromDay,
+        toDay: r.toDay,
+        rid: r.rid,
+        total: pv.total,
+        maxId: pv.maxId,
+        floodMode,
+        toCapped: r.toCapped,
+      });
+      return json(res, 200, {
+        ok: true,
+        ...pv,
+        fromDay: r.fromDay,
+        toDay: r.toDay,
+        to: r.to,
+        toCapped: r.toCapped,
+        token,
+        backupSuggested: pv.total > 50000,
+        floodMode,
+      });
+    } catch (err) {
+      return json(res, 400, { ok: false, error: err.message });
+    }
+  }
+
+  if (p === '/prune/cancel' && req.method === 'POST') {
+    if (!pruneJob) return json(res, 200, { ok: true, cancelled: false, message: '没有正在执行的清理' });
+    pruneJob.cancelled = true;
+    return json(res, 200, { ok: true, cancelled: true });
+  }
+
+  if (p === '/prune/status' && req.method === 'GET') {
+    return json(res, 200, {
+      ok: true,
+      busy: Boolean(maintenanceBusy),
+      maintenance: maintenanceBusy ? { ...maintenanceBusy } : null,
+      prune: pruneJob
+        ? {
+            running: true,
+            cancelled: pruneJob.cancelled,
+            fromDay: pruneJob.fromDay,
+            toDay: pruneJob.toDay,
+            rid: pruneJob.rid,
+            removed: pruneJob.removed,
+            total: pruneJob.total,
+            phase: pruneJob.phase,
+          }
+        : null,
+    });
+  }
+
+  if (p === '/prune/range' && req.method === 'POST') {
+    let body;
+    try {
+      body = await readBody(req);
+    } catch (err) {
+      return json(res, 400, { ok: false, error: err.message });
+    }
+    const entry = prunePreviews.get(String(body.token || ''));
+    if (!entry) return json(res, 400, { ok: false, error: '预览已失效，请重新预览' });
+    if (Date.now() - Number(entry.at || 0) > 10 * 60 * 1000) {
+      prunePreviews.delete(String(body.token || ''));
+      return json(res, 400, { ok: false, error: '预览已超过 10 分钟，请重新预览' });
+    }
+    // 以 token 里的区间为准：预览时已经把「今天」封顶到点击时刻，
+    // 执行时重新解析日期会又变成未来 23:59:59，导致 token 永远对不上。
+    const r = {
+      from: Number(entry.from),
+      to: Number(entry.to),
+      fromDay: entry.fromDay,
+      toDay: entry.toDay,
+      rid: Number(entry.rid) || 0,
+      toCapped: Boolean(entry.toCapped),
+    };
+    const pv = store.previewRange(r);
+    if (entry.total !== pv.total || entry.maxId !== pv.maxId) {
+      return json(res, 409, {
+        ok: false,
+        error: '数据在预览后发生变化，请重新预览再确认',
+        preview: {
+          ...pv,
+          fromDay: r.fromDay,
+          toDay: r.toDay,
+          to: r.to,
+          toCapped: r.toCapped,
+          token: pruneToken({
+            ...r,
+            total: pv.total,
+            maxId: pv.maxId,
+            floodMode: entry.floodMode || 'overlap',
+          }),
+        },
+      });
+    }
+    if (!beginMaintenance('prune-range')) {
+      return json(res, 409, { ok: false, error: maintenanceError() });
+    }
+    prunePreviews.delete(String(body.token || ''));
+    const job = {
+      cancelled: false,
+      fromDay: r.fromDay,
+      toDay: r.toDay,
+      rid: r.rid,
+      removed: 0,
+      total: pv.total,
+      phase: 'starting',
+    };
+    pruneJob = job;
+    const startedAt = Date.now();
+    try {
+      const backupWanted = body.backup === true || (body.backup !== false && pv.total > 50000);
+      let backup = null;
+      if (backupWanted) {
+        job.phase = 'backup';
+        broadcast('pruneprogress', {
+          phase: 'backup',
+          done: 0,
+          total: pv.total,
+          fromDay: r.fromDay,
+          toDay: r.toDay,
+          rid: r.rid,
+        });
+        store.metaSet('last_maintenance', 'pre-prune-backup');
+        backup = await backupBeforePrune();
+        broadcast('pruneprogress', { phase: 'backup-done', bytes: backup.bytes, path: backup.path });
+      }
+      job.phase = 'deleting';
+      const out = await store.pruneRange({
+        from: r.from,
+        to: r.to,
+        rid: r.rid,
+        removeDupes: body.removeDupes !== false,
+        removeHighlights: body.removeHighlights === true,
+        floodMode: entry.floodMode === 'tail' ? 'tail' : 'overlap',
+        shouldStop: () => job.cancelled,
+        onProgress: (x) => {
+          job.phase = x.phase;
+          if (x.done != null) job.removed = x.done;
+          broadcast('pruneprogress', {
+            ...x,
+            fromDay: r.fromDay,
+            toDay: r.toDay,
+            rid: r.rid,
+          });
+        },
+      });
+      if (out.removed > 0 || out.dupesRemoved > 0 || out.highlightsRemoved > 0) {
+        analysis.clearCaches();
+        store.metaSet('last_manual_prune_at', String(Date.now()));
+      }
+      store.invalidateStats();
+      broadcast('stats', store.stats());
+      const ms = Date.now() - startedAt;
+      console.log(
+        `[清理] ${r.fromDay}..${r.toDay}${r.rid ? ' rid=' + r.rid : ''} 删除 ${out.removed} 条` +
+          `${out.dupesRemoved ? ` / dupes ${out.dupesRemoved}` : ''}` +
+          `${out.highlightsRemoved ? ` / 看点 ${out.highlightsRemoved}` : ''}` +
+          `${out.stopped ? '（已取消）' : ''} ${ms}ms`
+      );
+      return json(res, 200, {
+        ok: true,
+        ...out,
+        backup,
+        fromDay: r.fromDay,
+        toDay: r.toDay,
+        rid: r.rid,
+        ms,
+      });
+    } catch (err) {
+      console.warn(`[清理] 区间清理失败：${err.message}`);
+      broadcast('pruneprogress', { phase: 'error', message: err.message });
+      return json(res, 500, { ok: false, error: err.message });
+    } finally {
+      pruneJob = null;
+      endMaintenance();
+    }
+  }
+
   // 设置 / 维护。retentionDays = 0 表示永久保留（不再自动清理）。
   if (p === '/maintenance' && req.method === 'POST') {
     const body = await readBody(req);
     const raw = body.retentionDays;
     const days = raw === 0 || raw === '0' ? 0 : Number(raw) > 0 ? Number(raw) : NaN;
     if (!Number.isFinite(days)) return json(res, 400, { ok: false, error: 'retentionDays 需要是 0 或正整数' });
-    store.metaSet('retentionDays', String(days));
-    RETENTION_DAYS = days;
-    const removed = days > 0 ? await store.prune(days) : 0;
-    if (removed > 0) analysis.clearCaches();
-    if (days === 0) console.log('[维护] 已改为永久保留，不再自动清理');
-    return json(res, 200, { ok: true, removed, retentionDays: days });
+    if (!beginMaintenance('maintenance')) {
+      return json(res, 409, { ok: false, error: maintenanceError() });
+    }
+    try {
+      store.metaSet('retentionDays', String(days));
+      RETENTION_DAYS = days;
+      const removed = days > 0 ? await store.prune(days) : 0;
+      if (removed > 0) analysis.clearCaches();
+      if (days === 0) console.log('[维护] 已改为永久保留，不再自动清理');
+      return json(res, 200, { ok: true, removed, retentionDays: days });
+    } finally {
+      endMaintenance();
+    }
   }
 
   if (p === '/lexicon' && req.method === 'GET') {
@@ -1393,14 +1713,22 @@ async function handleApi(req, res, url) {
 
   // 导出：直接下载一个 .db 库包（默认匿名）
   if (p === '/library/export' && req.method === 'GET') {
+    if (!beginMaintenance('library-export')) {
+      return json(res, 409, { ok: false, error: maintenanceError() });
+    }
     const anon = q.get('anon') !== '0';
-    const out = await library.exportLibrary(store, {
-      rid: Number(q.get('rid')) || 0,
-      from: Number(q.get('from')) || 0,
-      to: Number(q.get('to')) || 0,
-      anon,
-      name: q.get('name') || '',
-    });
+    let out;
+    try {
+      out = await library.exportLibrary(store, {
+        rid: Number(q.get('rid')) || 0,
+        from: Number(q.get('from')) || 0,
+        to: Number(q.get('to')) || 0,
+        anon,
+        name: q.get('name') || '',
+      });
+    } finally {
+      endMaintenance();
+    }
     const stamp = new Date().toISOString().slice(0, 10);
     const suffix = anon ? 'anon' : 'full';
     res.writeHead(200, {
@@ -1423,13 +1751,27 @@ async function handleApi(req, res, url) {
   // 导入：请求体就是库包文件本身（不搞 multipart，零依赖）
   if (p === '/library/import' && req.method === 'POST') {
     const tmp = path.join(os.tmpdir(), `danmu-import-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.db`);
+    if (!beginMaintenance('library-import')) {
+      return json(res, 409, { ok: false, error: maintenanceError() });
+    }
+    let releaseLock = true;
+    let lockReleased = false;
+    const releaseMaintenance = () => {
+      if (!lockReleased) {
+        lockReleased = true;
+        endMaintenance();
+      }
+    };
     let size = 0;
     try {
       size = await receiveFile(req, tmp, 512 * 1024 * 1024);
     } catch (err) {
+      releaseMaintenance();
+      fs.rm(tmp, { force: true }, () => {});
       return json(res, err.message === '文件太大' ? 413 : 400, { ok: false, error: err.message });
     }
     if (!size) {
+      releaseMaintenance();
       fs.rm(tmp, { force: true }, () => {});
       return json(res, 400, { ok: false, error: '没有收到文件' });
     }
@@ -1440,11 +1782,13 @@ async function handleApi(req, res, url) {
         deferFloods: true,
       });
       store.invalidateStats();
+      store.invalidateUserIndex();
       analysis.clearCaches();
       broadcast('rooms', roomListFull());
       broadcast('stats', store.stats());
       json(res, 200, { ok: true, ...out });
       if (out.floodPending) {
+        releaseLock = false;
         setTimeout(() => {
           try {
             broadcast('libprogress', { phase: 'recompute', step: 'floods' });
@@ -1464,12 +1808,18 @@ async function handleApi(req, res, url) {
           } catch (err) {
             console.warn(`[库包] 后台重算弹幕潮失败：${err.message}`);
             broadcast('libprogress', { phase: 'error', message: err.message });
+          } finally {
+            releaseMaintenance();
           }
         }, 100).unref?.();
       }
       return;
+    } catch (err) {
+      releaseMaintenance();
+      throw err;
     } finally {
       fs.rm(tmp, { force: true }, () => {});
+      if (releaseLock) releaseMaintenance();
     }
   }
 

@@ -98,6 +98,38 @@
       basisNote: '全量：总数、均长、短文本、夜间、去重；文本类（情绪/广告/对立/节奏/标签证据）：最近 {n} 条样本',
     },
 
+    /** 按日期清理：设置页 */
+    MAINT: {
+      rangeTitle: '按日期清理',
+      from: '开始日期',
+      to: '结束日期',
+      allRooms: '全部房间',
+      preview: '预览要删多少',
+      previewing: '正在统计…',
+      total: '共 {n} 条弹幕',
+      days: '涉及 {n} 天',
+      size: '约占 {size}',
+      dupes: '同时清理重复留档（dupes）',
+      highlights: '同时清理看点（跨场可能不完整）',
+      backup: '删除前备份数据库',
+      backupHint: '删除量超过 5 万条时默认备份，备份文件在 .dbbackup',
+      confirm: '确认删除这些弹幕',
+      confirmText: '确认删除 {n} 条弹幕？此操作不可恢复。',
+      toNow: '含今天：只清理到 {time} 为止，之后新到的弹幕不会删',
+      cancel: '取消',
+      removing: '正在删除…已删 {n} 条',
+      cancelled: '已取消，已删 {n} 条',
+      done: '已删除 {n} 条',
+      failed: '清理失败：{msg}',
+      noRows: '这个区间没有弹幕',
+      selectDates: '请选择开始和结束日期',
+      backupRunning: '正在备份数据库，备份完成前不会删除…',
+      backupDone: '已备份 {size}，开始删除…',
+      dupesRunning: '正在清理重复留档…{n} 条',
+      floodRunning: '正在修正弹幕潮事件…',
+      moreDays: '…',
+    },
+
     /** 填 {key} 占位符；缺失的键原样保留，方便测试发现漏填 */
     fill(tpl, vars) {
       return String(tpl == null ? '' : tpl).replace(/\{(\w+)\}/g, (all, key) =>

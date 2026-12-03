@@ -311,6 +311,24 @@
           <button class="btn" id="set-prune">立即清理</button>
         </div>
         <p class="hint" id="set-retention-hint">清理会永久删除更早的弹幕，无法恢复。默认保留 90 天。</p>
+        <div class="prune-box">
+          <h3 id="prune-title">按日期清理</h3>
+          <div class="row-inline">
+            <input id="prune-from" class="mini-input" type="date">
+            <span>至</span>
+            <input id="prune-to" class="mini-input" type="date">
+            <select id="prune-rid" class="mini-input"></select>
+            <button class="btn" id="prune-preview">预览要删多少</button>
+          </div>
+          <div id="prune-choices" class="prune-checks" hidden>
+            <label><input type="checkbox" id="prune-dupes" checked><span id="prune-dupes-text"></span></label>
+            <label><input type="checkbox" id="prune-highlights"><span id="prune-highlights-text"></span></label>
+            <label><input type="checkbox" id="prune-backup"><span id="prune-backup-text"></span></label>
+          </div>
+          <div id="prune-panel" class="hint"></div>
+          <div id="prune-progress" class="hint"></div>
+          <button class="btn ghost tiny" id="prune-cancel" hidden>取消清理</button>
+        </div>
       </div>
 
       <div class="card">

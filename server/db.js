@@ -385,6 +385,8 @@ class Store {
     this._userIndex = null;
     this._userIndexAt = 0;
     this._userIndexPromise = null;
+    // 清理/导入后索引失效：用 generation 防止在途旧 promise 把旧数据写回来。
+    this._userIndexGen = 0;
     // /api/stats 的全表统计一次约 0.5 秒；SSE 首包和前端 15 秒刷新都会调，缓存 30 秒。
     this._statsCache = null;
     this._statsAt = 0;
@@ -702,7 +704,8 @@ class Store {
       )
       .all(...args);
     if (!cand.length) {
-      this.db.prepare('DELETE FROM flood_events WHERE event_start >= ?').run(scanFrom);
+      if (rid) this.db.prepare('DELETE FROM flood_events WHERE event_start >= ? AND rid = ?').run(scanFrom, Number(rid));
+      else this.db.prepare('DELETE FROM flood_events WHERE event_start >= ?').run(scanFrom);
       return { events: 0, candidates: 0 };
     }
 
@@ -755,8 +758,11 @@ class Store {
        ORDER BY cst ASC, id ASC LIMIT 1`
     );
 
-    this.db.prepare('DELETE FROM flood_events WHERE event_start >= ? AND rid IN (SELECT DISTINCT rid FROM messages WHERE cst >= ?)')
-      .run(scanFrom, scanFrom);
+    // 无条件清掉扫描窗口内的旧事件：不能只清「scanFrom 之后还有弹幕的 rid」。
+    // 尾部被整段删空的房间不在子查询里，旧事件会留下来变成幽灵事件。
+    // 指定 rid 时只清这个房间，避免单房间清理误删其他房间的潮事件。
+    if (rid) this.db.prepare('DELETE FROM flood_events WHERE event_start >= ? AND rid = ?').run(scanFrom, Number(rid));
+    else this.db.prepare('DELETE FROM flood_events WHERE event_start >= ?').run(scanFrom);
 
     const ins = this.stmt(
       `INSERT OR REPLACE INTO flood_events
@@ -2132,17 +2138,22 @@ class Store {
       return Promise.resolve(this._userIndex);
     }
     if (this._userIndexPromise) return this._userIndexPromise;
-    this._userIndexPromise = this._buildUserIndexAsync()
+    const gen = this._userIndexGen;
+    const p = this._buildUserIndexAsync()
       .then((rows) => {
+        if (gen !== this._userIndexGen) return this._userIndex || [];
         this._userIndex = rows;
         this._userIndexAt = Date.now();
         return rows;
       })
       .catch((err) => {
+        // 旧 generation 的失败不能再碰当前索引，更不能同步建一份旧数据。
+        if (gen !== this._userIndexGen) return this._userIndex || [];
         // worker 失败时退回主线程同步建一次；仍失败就继续用旧索引。
         console.error('[用户索引] worker 构建失败：' + err.message);
         try {
           const rows = this._buildUserIndex();
+          if (gen !== this._userIndexGen) return this._userIndex || [];
           this._userIndex = rows;
           this._userIndexAt = Date.now();
           return rows;
@@ -2152,9 +2163,38 @@ class Store {
         }
       })
       .finally(() => {
-        this._userIndexPromise = null;
+        // 只清自己那一代；旧 promise 完成时不能把新 promise 的句柄擦掉。
+        if (gen === this._userIndexGen && this._userIndexPromise === p) {
+          this._userIndexPromise = null;
+        }
       });
-    return this._userIndexPromise;
+    this._userIndexPromise = p;
+    return p;
+  }
+
+  /**
+   * 让用户索引失效：清空旧索引、作废在途 promise，并异步预热新一代。
+   * 消费点要用 topSendersAsync / findUsersAsync，否则第一次请求仍会同步重建。
+   */
+  invalidateUserIndex() {
+    this._userIndexGen += 1;
+    this._userIndex = null;
+    this._userIndexAt = 0;
+    this._userIndexPromise = null;
+    this.warmUserIndex({ force: true }).catch((err) => {
+      console.warn('[用户索引] 清理后预热失败：' + err.message);
+    });
+  }
+
+  /** /api/board 与 /api/users 用异步入口：等 worker 建完，避免主线程同步全表聚合。 */
+  async topSendersAsync(opts = {}) {
+    await this.warmUserIndex();
+    return this.topSenders(opts);
+  }
+
+  async findUsersAsync(q, limit = 20) {
+    await this.warmUserIndex();
+    return this.findUsers(q, limit);
   }
 
   _filterUsers(raw, limit) {
@@ -2346,8 +2386,231 @@ class Store {
     this.db.prepare('DELETE FROM highlights WHERE start_ms < ?').run(cutoff);
     // PASSIVE 不阻塞读；TRUNCATE 要求没有读者，挂机时很难满足，容易直接报 busy。
     this.db.exec('PRAGMA wal_checkpoint(PASSIVE)');
+    // 删掉整段数据后，全时段榜/用户搜索也必须失效；空房间的 msg_count 归零。
+    this.zeroEmptyRoomCounts();
+    this.invalidateUserIndex();
     this.invalidateStats();
     return removed;
+  }
+
+  /** 只把「一条弹幕都没有了」的房间计数归零；部分删除由 roomListFull 的 COUNT 覆盖。 */
+  zeroEmptyRoomCounts(rids = null) {
+    const list = rids && rids.length
+      ? rids
+      : this.db.prepare('SELECT rid FROM rooms').all().map((r) => Number(r.rid));
+    const has = this.db.prepare('SELECT 1 AS ok FROM messages WHERE rid = ? LIMIT 1');
+    const upd = this.db.prepare('UPDATE rooms SET msg_count = 0, last_msg_at = NULL WHERE rid = ?');
+    let n = 0;
+    for (const rid of list) {
+      if (!has.get(Number(rid))) {
+        n += Number(upd.run(Number(rid)).changes) || 0;
+      }
+    }
+    return n;
+  }
+
+  /** 删除和 [from,to] 重叠的弹幕潮事件；中间段清理用，不重建。 */
+  deleteFloodOverlap(from, to, rid = 0) {
+    const where = [
+      'event_start <= ?',
+      'event_start + COALESCE(dur_ms,0) >= ?',
+    ];
+    const args = [Number(to), Number(from)];
+    if (Number(rid)) {
+      where.push('rid = ?');
+      args.push(Number(rid));
+    }
+    return Number(
+      this.db
+        .prepare(`DELETE FROM flood_events WHERE ${where.join(' AND ')}`)
+        .run(...args).changes
+    ) || 0;
+  }
+
+  /** 某个区间内的条数、按天分布、房间分布；清理预览用。 */
+  previewRange({ from, to, rid = 0 } = {}) {
+    const f = Number(from);
+    const t = Number(to);
+    const r = Number(rid) || 0;
+    const where = ['cst >= ?', 'cst <= ?'];
+    const args = [f, t];
+    if (r) {
+      where.push('rid = ?');
+      args.push(r);
+    }
+    const sqlWhere = where.join(' AND ');
+    const total = Number(this.db.prepare(`SELECT COUNT(*) AS n FROM messages WHERE ${sqlWhere}`).get(...args).n) || 0;
+    const maxIdRow = this.db.prepare(`SELECT MAX(id) AS maxId FROM messages WHERE ${sqlWhere}`).get(...args);
+    const maxId = maxIdRow && maxIdRow.maxId != null ? Number(maxIdRow.maxId) : 0;
+    const dupes = Number(
+      this.db.prepare(`SELECT COUNT(*) AS n FROM dupes WHERE ${sqlWhere}`).get(...args).n
+    ) || 0;
+    const highlights = Number(
+      this.db
+        .prepare(
+          `SELECT COUNT(*) AS n FROM highlights WHERE start_ms >= ? AND start_ms <= ?${r ? ' AND rid = ?' : ''}`
+        )
+        .get(...(r ? [f, t, r] : [f, t])).n
+    ) || 0;
+    const days = this.db
+      .prepare(
+        `SELECT date(cst / 1000, 'unixepoch', 'localtime') AS day, COUNT(*) AS n
+           FROM messages WHERE ${sqlWhere}
+          GROUP BY day ORDER BY day`
+      )
+      .all(...args)
+      .map((x) => ({ day: x.day, n: Number(x.n) }));
+    const rooms = this.db
+      .prepare(
+        `SELECT rid, COUNT(*) AS n FROM messages WHERE ${sqlWhere}
+          GROUP BY rid ORDER BY n DESC`
+      )
+      .all(...args)
+      .map((x) => ({ rid: Number(x.rid), n: Number(x.n) }));
+    let bytes = 0;
+    try {
+      if (this.path && this.path !== ':memory:' && fs.existsSync(this.path)) {
+        bytes = fs.statSync(this.path).size;
+        for (const ext of ['-wal', '-shm']) {
+          const p = this.path + ext;
+          if (fs.existsSync(p)) bytes += fs.statSync(p).size;
+        }
+      }
+    } catch {
+      /* 预览不因磁盘状态失败 */
+    }
+    const all = Number(this.db.prepare('SELECT COUNT(*) AS n FROM messages').get().n) || 0;
+    const sizeEstimate = all > 0 && bytes > 0 ? Math.round((bytes * total) / all) : 0;
+    return { from: f, to: t, rid: r, total, maxId, dupes, highlights, days, rooms, bytes, sizeEstimate };
+  }
+
+  /**
+   * 按任意区间清理。5000 条/批，批间 setImmediate；shouldStop() 可取消。
+   * floodMode: 'overlap'（中间段只删重叠事件）| 'tail'（删到当前，重建）| 'none'。
+   */
+  async pruneRange({
+    from,
+    to,
+    rid = 0,
+    removeDupes = true,
+    removeHighlights = false,
+    floodMode = 'overlap',
+    onProgress,
+    shouldStop,
+  } = {}) {
+    const f = Number(from);
+    const t = Number(to);
+    const r = Number(rid) || 0;
+    if (!Number.isFinite(f) || !Number.isFinite(t) || f > t) throw new Error('日期区间不合法');
+    const where = ['cst >= ?', 'cst <= ?'];
+    const args = [f, t];
+    if (r) {
+      where.push('rid = ?');
+      args.push(r);
+    }
+    const sqlWhere = where.join(' AND ');
+    const affected = new Set(
+      this.db.prepare(`SELECT DISTINCT rid FROM messages WHERE ${sqlWhere}`).all(...args).map((x) => Number(x.rid))
+    );
+    const total = Number(
+      this.db.prepare(`SELECT COUNT(*) AS n FROM messages WHERE ${sqlWhere}`).get(...args).n
+    ) || 0;
+    const del = this.db.prepare(
+      `DELETE FROM messages WHERE id IN (
+         SELECT id FROM messages WHERE ${sqlWhere} LIMIT 5000
+       )`
+    );
+    let removed = 0;
+    let stopped = false;
+    for (;;) {
+      if (typeof shouldStop === 'function' && shouldStop()) {
+        stopped = true;
+        break;
+      }
+      const n = Number(del.run(...args).changes) || 0;
+      if (!n) break;
+      removed += n;
+      if (typeof onProgress === 'function') {
+        onProgress({ phase: 'messages', done: removed, total });
+      }
+      await new Promise((resolve) => setImmediate(resolve));
+    }
+    if (typeof shouldStop === 'function' && shouldStop()) stopped = true;
+
+    let dupesRemoved = 0;
+    let highlightsRemoved = 0;
+    if (!stopped && removeDupes) {
+      const dupWhere = ['cst >= ?', 'cst <= ?'];
+      const dupArgs = [f, t];
+      if (r) {
+        dupWhere.push('rid = ?');
+        dupArgs.push(r);
+      }
+      const dupDel = this.db.prepare(
+        `DELETE FROM dupes WHERE rowid IN (
+           SELECT rowid FROM dupes WHERE ${dupWhere.join(' AND ')} LIMIT 5000
+         )`
+      );
+      for (;;) {
+        if (typeof shouldStop === 'function' && shouldStop()) {
+          stopped = true;
+          break;
+        }
+        const n = Number(dupDel.run(...dupArgs).changes) || 0;
+        if (!n) break;
+        dupesRemoved += n;
+        if (typeof onProgress === 'function') onProgress({ phase: 'dupes', done: dupesRemoved });
+        await new Promise((resolve) => setImmediate(resolve));
+      }
+    }
+
+    if (!stopped && removeHighlights) {
+      const hlWhere = ['start_ms >= ?', 'start_ms <= ?'];
+      const hlArgs = [f, t];
+      if (r) {
+        hlWhere.push('rid = ?');
+        hlArgs.push(r);
+      }
+      highlightsRemoved = Number(
+        this.db.prepare(`DELETE FROM highlights WHERE ${hlWhere.join(' AND ')}`).run(...hlArgs).changes
+      ) || 0;
+    }
+
+    // 弹幕删完后，把「整间房被删空」的计数归零，避免侧栏回退到旧 msg_count。
+    const emptiedRooms = this.zeroEmptyRoomCounts([...affected]);
+
+    let floodChanged = 0;
+    if (!stopped && floodMode !== 'none') {
+      if (floodMode === 'tail') {
+        // 尾部清理会删掉 f 之后的所有弹幕，先把这一段的潮事件整段清掉；
+        // 正常完成时只需重建最近 24 小时（活跃窗口），避免「删 90 天」变成全量重算；
+        // 取消/中断时消息还在，必须从 f 全量重建，保证事件与剩余消息一致。
+        if (r) this.db.prepare('DELETE FROM flood_events WHERE event_start >= ? AND rid = ?').run(f, r);
+        else this.db.prepare('DELETE FROM flood_events WHERE event_start >= ?').run(f);
+        const since = stopped ? f : Math.max(f, Date.now() - 24 * 3600 * 1000);
+        this.rebuildFloods({ since, rid: r });
+        floodChanged = 1;
+      } else {
+        floodChanged = this.deleteFloodOverlap(f, t, r);
+      }
+      if (typeof onProgress === 'function') onProgress({ phase: 'flood', changed: floodChanged });
+    }
+
+    this.db.exec('PRAGMA wal_checkpoint(PASSIVE)');
+    if (removed || dupesRemoved || highlightsRemoved) this.invalidateUserIndex();
+    this.invalidateStats();
+    if (typeof onProgress === 'function') {
+      onProgress({ phase: 'done', done: removed, dupes: dupesRemoved, highlights: highlightsRemoved, stopped });
+    }
+    return {
+      removed,
+      stopped,
+      dupesRemoved,
+      highlightsRemoved,
+      emptiedRooms,
+      floodChanged,
+      total,
+    };
   }
 
   // ---------------------------------------------------------------- 词条归类
