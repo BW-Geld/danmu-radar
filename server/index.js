@@ -21,6 +21,9 @@ const hl = require('./highlights');
 const library = require('./library');
 const { PRESETS } = require('./affixes');
 const COPY = require('../shared/copy');
+const startupGuard = require('./startup-guard');
+const timing = require('./timing');
+const { startWatchdog } = require('./watchdog');
 
 const HOST = process.env.DANMU_HOST || '127.0.0.1';
 const PORT = Number(process.env.DANMU_PORT || 7788);
@@ -48,8 +51,26 @@ function dayRange(input) {
   return { from, to: from + 24 * 3600 * 1000, date };
 }
 
+const bootLock = startupGuard.acquireStartupLock();
+process.on('exit', () => {
+  try {
+    bootLock.release();
+  } catch {
+    /* ignore */
+  }
+  try {
+    watchdog.stop();
+    timing.close();
+  } catch {
+    /* ignore */
+  }
+});
+const watchdog = startWatchdog(path.join(startupGuard.dataDir(), 'freeze.log'));
+timing.logParent();
+timing.mark('before-store');
 const store = new Store();
 store.open();
+timing.mark('store-open');
 
 // 测试/探针用：只打印「打算怎么打开界面」，不真的拉窗口
 const DRY_RUN = process.env.DANMU_DRY === '1';
@@ -238,30 +259,76 @@ let backfillBusy = false;
 function backfillDerived() {
   if (backfillBusy) {
     console.warn('[维护] 回填跳过：上一轮未完成');
-    return;
+    return Promise.resolve(false);
+  }
+  if (maintenanceBusy || floodBusy) {
+    console.warn('[维护] 回填跳过：其它维护任务进行中');
+    return Promise.resolve(false);
   }
   backfillBusy = true;
   const startedAt = Date.now();
-  try {
-    let total = 0;
-    for (;;) {
-      const n = store.backfillTopics(4000);
-      total += n;
-      if (n < 4000) break;
+  timing.mark('backfill-worker-start');
+  return new Promise((resolve) => {
+    let worker = null;
+    let done = false;
+    let lastLog = 0;
+    const finish = (ok, detail = '') => {
+      if (done) return;
+      done = true;
+      backfillBusy = false;
+      const ms = Date.now() - startedAt;
+      if (ms >= 1000) console.log(`[维护] 回填耗时 ${ms}ms${detail ? ` ${detail}` : ''}`);
+      timing.mark('backfill-worker-done', `${ms}ms ${detail}`);
+      resolve(ok);
+    };
+    try {
+      worker = new Worker(path.join(__dirname, 'backfill-worker.js'), {
+        workerData: { dbPath: store.path, batch: 2000 },
+      });
+    } catch (err) {
+      console.warn(`[维护] 回填 worker 启动失败：${err.message}`);
+      finish(false, 'worker-start-failed');
+      return;
     }
-    if (total) console.log(`[维护] 回填词条分类 ${total} 条`);
-    store.metaSet('topic_v1', String(Date.now()));
-  } catch (err) {
-    console.warn(`[维护] 回填失败：${err.message}`);
-  } finally {
-    backfillBusy = false;
-    const ms = Date.now() - startedAt;
-    if (ms >= 1000) console.log(`[维护] 回填耗时 ${ms}ms`);
-  }
+    worker.on('message', (msg) => {
+      if (!msg || typeof msg !== 'object') return;
+      if (msg.type === 'progress') {
+        if (msg.total - lastLog >= 50000) {
+          lastLog = msg.total;
+          console.log(`[维护] 回填进度 ${msg.total} 条`);
+        }
+        return;
+      }
+      if (msg.type === 'done') {
+        if (msg.total) console.log(`[维护] 回填词条分类 ${msg.total} 条`);
+        finish(true, `total=${msg.total}`);
+        return;
+      }
+      if (msg.type === 'error') {
+        console.warn(`[维护] 回填失败：${msg.error}`);
+        finish(false, 'worker-error');
+      }
+    });
+    worker.on('error', (err) => {
+      console.warn(`[维护] 回填 worker 失败：${err.message}`);
+      finish(false, 'worker-crash');
+    });
+    worker.on('exit', (code) => {
+      if (!done) {
+        if (code !== 0) console.warn(`[维护] 回填 worker 退出 code=${code}`);
+        finish(code === 0, `exit=${code}`);
+      }
+    });
+    worker.unref();
+  });
 }
 
 let floodBusy = false;
 function autoFloods() {
+  if (backfillBusy) {
+    console.warn('[维护] 弹幕潮重建跳过：回填进行中');
+    return;
+  }
   if (maintenanceBusy) {
     console.warn(`[维护] 弹幕潮重建跳过：${maintenanceBusy.kind} 进行中`);
     return;
@@ -273,7 +340,7 @@ function autoFloods() {
   floodBusy = true;
   const startedAt = Date.now();
   try {
-    const r = store.rebuildFloods({ since: Date.now() - 20 * 60000 });
+    const r = timing.timedSync('rebuildFloods', () => store.rebuildFloods({ since: Date.now() - 20 * 60000 }));
     if (r.events) console.log(`[维护] 弹幕潮事件 ${r.events} 个（候选桶 ${r.candidates}）`);
   } catch (err) {
     console.warn(`[维护] 弹幕潮重建失败：${err.message}`);
@@ -285,8 +352,9 @@ function autoFloods() {
 }
 
 setTimeout(() => {
-  backfillDerived();
-  autoFloods();
+  backfillDerived()
+    .catch((err) => console.warn(`[维护] 回填失败：${err.message}`))
+    .then(() => autoFloods());
 }, 20 * 1000).unref();
 setInterval(autoFloods, 60 * 1000).unref();
 
@@ -903,9 +971,15 @@ function serveStatic(req, res, pathname) {
 
 // ---------------------------------------------------------------- 路由
 
+let apiReqSeq = 0;
+
 async function handleApi(req, res, url) {
   const p = url.pathname.replace(/^\/api/, '') || '/';
   const q = url.searchParams;
+  const reqId = ++apiReqSeq;
+  const reqPath = `${url.pathname}${url.search || ''}`;
+  watchdog.note(reqPath);
+  timing.noteRequest(reqId, p);
 
   // 轻量探活：启动器用它判断服务是否已经就绪（不碰库、不带统计）
   if (p === '/ping' && req.method === 'GET') {
@@ -1863,6 +1937,7 @@ async function handleApi(req, res, url) {
 
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
+  watchdog.note(req.url);
 
   res.setHeader('access-control-allow-origin', '*');
   res.setHeader('access-control-allow-headers', 'content-type');
@@ -2579,6 +2654,7 @@ function openBrowser(opts = {}) {
 }
 
 server.listen(PORT, HOST, async () => {
+  timing.mark('listen');
   console.log('');
   console.log('  弹幕雷达 · 斗鱼弹幕统计工具');
   console.log(`  ▶ http://${HOST}:${PORT}`);
@@ -2594,14 +2670,21 @@ server.listen(PORT, HOST, async () => {
 
   if (process.env.DANMU_OPEN === '1') openBrowser();
 
+  timing.mark('before-restore');
   collector.restore();
+  timing.mark('restore-returned');
 
   // 用户索引要全表聚合一次（约 3 秒），放到启动后后台做；之后 /api/users 直接读内存。
-  store.warmUserIndex().then((rows) => {
+  timing.mark('warm-user-index-before');
+  const warmPromise = store.warmUserIndex();
+  timing.mark('warm-user-index-returned');
+  warmPromise.then((rows) => {
+    timing.mark('user-index', String(rows.length || 0));
     if (rows.length) console.log(`  ▶ 用户索引 ${rows.length} 人`);
   }).catch(() => {});
 
   // 上次改前后缀中途退出：stem 可能只重算了一半，启动后后台补完。
+  timing.mark('affix-check');
   if (store.metaGet('affixes_dirty') === '1') {
     setTimeout(() => {
       store
@@ -2611,16 +2694,17 @@ server.listen(PORT, HOST, async () => {
     }, 3000).unref?.();
   }
 
-  // 自愈：库里有大量弹幕却没有任何潮记录（外部合并/换库后常见），后台重建一次。
-  // 不重建的话，检索面板会显示「弹幕潮 0 次」，看着像功能坏了。
+  // 自愈：库里有大量弹幕却没有任何潮记录（外部合并/换库后常见）。
+  // 绝不能在主线程全量重建：47 万库实测 951s，162 万会小时级；这里只告警，等 worker。
+  timing.mark('self-heal-schedule');
   setTimeout(() => {
     try {
       const total = store.stats().total;
       const events = store.db.prepare('SELECT COUNT(*) AS c FROM flood_events').get().c;
       if (total > 1000 && events === 0) {
-        console.log(`[维护] 库内 ${total} 条但没有潮记录，后台重建…`);
-        const r = store.rebuildFloods({ since: 0 });
-        console.log(`[维护] 重建完成：${r.events} 个事件 / ${r.candidates} 个候选桶`);
+        console.warn(
+          `[维护] 库内 ${total} 条但没有潮记录，跳过主线程全量重建（需 worker；先只告警）`
+        );
       }
     } catch (err) {
       console.log(`[维护] 潮记录自检失败：${err.message}`);
@@ -2629,6 +2713,7 @@ server.listen(PORT, HOST, async () => {
 
   // 浏览器标签模式没法拦「关窗口」，只能看界面连接断没断：断了给一段宽限期，还不回来就退出。
   setInterval(uiMonitor, 2000).unref?.();
+  timing.mark('listen-callback-done');
 });
 
 let closing = false;

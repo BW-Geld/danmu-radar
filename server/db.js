@@ -387,6 +387,9 @@ class Store {
     this._userIndexPromise = null;
     // 清理/导入后索引失效：用 generation 防止在途旧 promise 把旧数据写回来。
     this._userIndexGen = 0;
+    // worker 连续失败时退避，避免每个请求都重新拉一次 worker；启动期绝不回主线程同步建。
+    this._userIndexFails = 0;
+    this._userIndexRetryAt = 0;
     // /api/stats 的全表统计一次约 0.5 秒；SSE 首包和前端 15 秒刷新都会调，缓存 30 秒。
     this._statsCache = null;
     this._statsAt = 0;
@@ -1330,11 +1333,13 @@ class Store {
    * 排行榜：一段时间内发弹幕最多的人。
    * 按 uid 聚合，昵称取最后一次出现（改名后以新昵称为准），同时给出跨了几个房间。
    */
-  topSenders({ rid, from, to, limit = 20 } = {}) {
+  topSenders({ rid, from, to, limit = 20, noSync = false } = {}) {
     const lim = Math.min(Number(limit) || 20, 100);
     // 全部时间、全部房间：直接复用启动时建好的用户索引，避免每次 GROUP BY 30 万行。
     // 指定房间或时间段仍走 SQL（索引没有 rid/时间维度）。
     if (!rid && from == null && to == null) {
+      // 启动期 worker 还没建好时，绝不能在请求线程里同步建全量索引。
+      if (!this._userIndex && noSync) return [];
       try {
         const idx = this._userIndex || this._buildUserIndex();
         if (!this._userIndex) {
@@ -2138,29 +2143,30 @@ class Store {
       return Promise.resolve(this._userIndex);
     }
     if (this._userIndexPromise) return this._userIndexPromise;
+    // worker 刚失败过：60 秒内不要再为每个请求重新拉 worker，直接用旧索引/空态。
+    if (!force && this._userIndexRetryAt && Date.now() < this._userIndexRetryAt) {
+      return Promise.resolve(this._userIndex || []);
+    }
     const gen = this._userIndexGen;
     const p = this._buildUserIndexAsync()
       .then((rows) => {
         if (gen !== this._userIndexGen) return this._userIndex || [];
         this._userIndex = rows;
         this._userIndexAt = Date.now();
+        this._userIndexFails = 0;
+        this._userIndexRetryAt = 0;
         return rows;
       })
       .catch((err) => {
-        // 旧 generation 的失败不能再碰当前索引，更不能同步建一份旧数据。
+        // 旧 generation 的失败不能再碰当前索引。
         if (gen !== this._userIndexGen) return this._userIndex || [];
-        // worker 失败时退回主线程同步建一次；仍失败就继续用旧索引。
-        console.error('[用户索引] worker 构建失败：' + err.message);
-        try {
-          const rows = this._buildUserIndex();
-          if (gen !== this._userIndexGen) return this._userIndex || [];
-          this._userIndex = rows;
-          this._userIndexAt = Date.now();
-          return rows;
-        } catch (err2) {
-          console.error('[用户索引] 同步兜底失败：' + err2.message);
-          return this._userIndex || [];
+        // 启动期绝不回主线程同步建 1.6M 用户索引；保留旧索引并退避，下一次由请求或定时器再试。
+        this._userIndexFails += 1;
+        this._userIndexRetryAt = Date.now() + 60 * 1000;
+        if (this._userIndexFails === 1) {
+          console.error(`[用户索引] worker 构建失败，60 秒内不重试：${err.message}`);
         }
+        return this._userIndex || [];
       })
       .finally(() => {
         // 只清自己那一代；旧 promise 完成时不能把新 promise 的句柄擦掉。
@@ -2181,6 +2187,8 @@ class Store {
     this._userIndex = null;
     this._userIndexAt = 0;
     this._userIndexPromise = null;
+    this._userIndexFails = 0;
+    this._userIndexRetryAt = 0;
     this.warmUserIndex({ force: true }).catch((err) => {
       console.warn('[用户索引] 清理后预热失败：' + err.message);
     });
@@ -2189,12 +2197,14 @@ class Store {
   /** /api/board 与 /api/users 用异步入口：等 worker 建完，避免主线程同步全表聚合。 */
   async topSendersAsync(opts = {}) {
     await this.warmUserIndex();
-    return this.topSenders(opts);
+    if (!this._userIndex) return [];
+    return this.topSenders({ ...opts, noSync: true });
   }
 
   async findUsersAsync(q, limit = 20) {
     await this.warmUserIndex();
-    return this.findUsers(q, limit);
+    if (!this._userIndex) return [];
+    return this.findUsers(q, limit, { noSync: true });
   }
 
   _filterUsers(raw, limit) {
@@ -2226,7 +2236,7 @@ class Store {
   }
 
   /** 昵称或 uid 模糊查找用户；q 为空时按发言量列出活跃用户 */
-  findUsers(q, limit = 20) {
+  findUsers(q, limit = 20, { noSync = false } = {}) {
     const raw = String(q || '').trim();
     const asked = Number(limit);
     const lim = Number.isFinite(asked) ? Math.trunc(asked) : 20;
@@ -2235,6 +2245,7 @@ class Store {
       return this._filterUsers(raw, lim);
     }
     if (!this._userIndex) {
+      if (noSync) return [];
       try {
         this._userIndex = this._buildUserIndex();
         this._userIndexAt = Date.now();
