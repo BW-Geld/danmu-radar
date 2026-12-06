@@ -369,6 +369,7 @@ function autoFloods() {
     });
 }
 
+// 回填的 SELECT 在冷缓存下会全表扫（实测 32s）；延后 60 秒，避开启动高峰。
 setTimeout(() => {
   backfillDerived()
     .catch((err) => console.warn(`[维护] 回填失败：${err.message}`))
