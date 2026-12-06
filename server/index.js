@@ -298,7 +298,7 @@ function backfillDerived() {
     };
     try {
       worker = new Worker(path.join(__dirname, 'backfill-worker.js'), {
-        workerData: { dbPath: store.path, batch: 2000 },
+        workerData: { dbPath: store.path, batch: 500 },
       });
     } catch (err) {
       console.warn(`[维护] 回填 worker 启动失败：${err.message}`);
@@ -307,15 +307,27 @@ function backfillDerived() {
     }
     worker.on('message', (msg) => {
       if (!msg || typeof msg !== 'object') return;
-      if (msg.type === 'progress') {
-        if (msg.total - lastLog >= 50000) {
-          lastLog = msg.total;
-          console.log(`[维护] 回填进度 ${msg.total} 条`);
+      if (msg.type === 'batch') {
+        // 全项目唯一的写者就是主线程：worker 只给行，这里 200 行一个小事务写回。
+        try {
+          const n = store.applyTopicRows(msg.rows);
+          if (msg.total - lastLog >= 50000) {
+            lastLog = msg.total;
+            console.log(`[维护] 回填进度 ${msg.total} 条`);
+          }
+          if (n) worker.postMessage('ack');
+          else worker.postMessage('ack');
+        } catch (err) {
+          console.warn(`[维护] 回填写入失败：${err.message}`);
+          worker.postMessage('ack');
         }
         return;
       }
       if (msg.type === 'done') {
-        if (msg.total) console.log(`[维护] 回填词条分类 ${msg.total} 条`);
+        if (msg.total) {
+          store.metaSet('topic_v1', String(Date.now()));
+          console.log(`[维护] 回填词条分类 ${msg.total} 条`);
+        }
         finish(true, `total=${msg.total}`);
         return;
       }
@@ -643,8 +655,10 @@ function roomList() {
 function roomListFull() {
   const list = roomList();
   const seen = new Set(list.map((r) => Number(r.rid)));
+  // 房间汇总（全表按 rid 聚合）冷页能到 30 秒，放 stats worker 里算，主线程只读缓存。
+  const summary = (statsService.getRooms && statsService.getRooms()) || store.messageRoomSummary();
   const counts = new Map();
-  for (const o of store.messageRoomSummary()) {
+  for (const o of summary) {
     counts.set(o.rid, o.n);
     if (seen.has(o.rid)) continue;
     list.push({

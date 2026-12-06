@@ -248,6 +248,13 @@ function open(dbPath = DB_PATH, { readOnly = false } = {}) {
     db.exec("ALTER TABLE gaps ADD COLUMN reason TEXT NOT NULL DEFAULT 'reconnect'");
   }
   db.exec('CREATE INDEX IF NOT EXISTS idx_msg_topic ON messages(rid, topic, cst)');
+  // 回填只用这一列：部分索引让「topic IS NULL 扫全表」变成小范围扫。
+  // 但建索引本身要扫全表（实测 969MB 库冷态 259 秒），只在真的需要回填时建；
+  // 已经回填过的库（meta.topic_v1 存在）直接跳过，别把启动卡死。
+  const topicBackfilled = db.prepare("SELECT 1 AS ok FROM meta WHERE k = 'topic_v1'").get();
+  if (!topicBackfilled) {
+    db.exec('CREATE INDEX IF NOT EXISTS idx_msg_topic_null ON messages(id) WHERE topic IS NULL');
+  }
   db.exec('CREATE INDEX IF NOT EXISTS idx_msg_stem  ON messages(rid, stem, cst)');
   // 检索结果「展开」查的是跨房间的说法（不带 rid），上面那个索引第一列是 rid，
   // 用不上；这里按 stem 打头再建一个，查询计划才能走索引而不是全表扫。
@@ -1164,7 +1171,7 @@ class Store {
   /** 消息里出现过、但 rooms 表里没有的房间（房间记录被删/丢失时，历史不该跟着消失）。 */
   messageRoomSummary({ fresh = false } = {}) {
     const now = Date.now();
-    if (!fresh && this._roomSummaryCache && now - this._roomSummaryAt < 30000) {
+    if (!fresh && this._roomSummaryCache && now - this._roomSummaryAt < 60000) {
       return this._roomSummaryCache.map((r) => ({ ...r }));
     }
     // 只扫 (rid, cst) 覆盖索引，不碰表：原写法要读 room_name/source，必然全表扫（冷态 16 秒）。
@@ -2930,6 +2937,39 @@ class Store {
    * 给历史数据补 topic / stem，并修掉「归一化为空」的旧 ntxt（旧版把它们存成空串，
    * 导致纯表情弹幕检索不到、也算不进弹幕潮）。每次最多 limit 行，由调用方循环到返回 0。
    */
+  /** 只读：取一批还没回填 topic 的行（走 idx_msg_topic_null 部分索引）。 */
+  pendingTopicRows(limit = 500) {
+    return this.db
+      .prepare("SELECT id, txt FROM messages WHERE kind = 'chat' AND topic IS NULL LIMIT ?")
+      .all(Math.max(1, Number(limit) || 500));
+  }
+
+  /** 主线程写：把 worker 算好的 topic/stem/ntxt 按 200 行一个小事务写回。 */
+  applyTopicRows(rows) {
+    if (!rows || !rows.length) return 0;
+    const upd = this.stmt('UPDATE messages SET topic = ?, stem = ?, ntxt = ? WHERE id = ?');
+    let n = 0;
+    for (let i = 0; i < rows.length; i += 200) {
+      const chunk = rows.slice(i, i + 200);
+      this.exec('BEGIN IMMEDIATE');
+      try {
+        for (const r of chunk) {
+          upd.run(r.topic || '', r.stem || '', r.ntxt || '', r.id);
+          n++;
+        }
+        this.exec('COMMIT');
+      } catch (err) {
+        try {
+          this.exec('ROLLBACK');
+        } catch (e2) {
+          err.message += ` (rollback: ${e2.message})`;
+        }
+        throw err;
+      }
+    }
+    return n;
+  }
+
   backfillTopics(limit = 4000) {
     phase(PH.BACKFILL_BEGIN, limit);
     try {

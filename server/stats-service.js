@@ -26,6 +26,8 @@ class StatsService {
     this.busy = false;
     this.timer = null;
     this.lastPersist = 0;
+    this.rooms = null;
+    this.roomsAt = 0;
     this.lastDur = 0;
     this.mode = process.env.DANMU_STATS_SQL === 'split' ? 'split' : 'merged';
     this.log = (m) => console.log(m);
@@ -61,7 +63,11 @@ class StatsService {
     if (this.busy || !this.store) return;
     this.busy = true;
     const w = new Worker(path.join(__dirname, 'stats-worker.js'), {
-      workerData: { dbPath: this.store.path, mode: this.mode },
+      workerData: {
+        dbPath: this.store.path,
+        mode: this.mode,
+        needRooms: !this.rooms || Date.now() - this.roomsAt > 60000,
+      },
     });
     this.worker = w;
     w.once('message', (msg) => {
@@ -74,7 +80,12 @@ class StatsService {
       }
       if (msg && msg.ok) {
         const first = !this.snapshot;
-        this.snapshot = { ...msg.stats, at: Date.now(), durMs: Math.round(msg.stats.durMs) };
+        if (Array.isArray(msg.stats.rooms)) {
+          this.rooms = msg.stats.rooms;
+          this.roomsAt = Date.now();
+        }
+        const { rooms: _rooms, roomsMs: _roomsMs, ...rest } = msg.stats;
+        this.snapshot = { ...rest, at: Date.now(), durMs: Math.round(msg.stats.durMs) };
         this.lastDur = msg.stats.durMs;
         this.persist();
         if (first || msg.stats.durMs > 3000) {
@@ -108,6 +119,11 @@ class StatsService {
   }
 
   /** 导入/清理后让下一次尽快重算（不阻塞请求）。 */
+  /** 房间汇总由 stats worker 顺带算，主线程只读缓存；没有再退回同步扫。 */
+  getRooms() {
+    return this.rooms;
+  }
+
   refresh() {
     this.schedule(50);
   }

@@ -1,32 +1,37 @@
-'use strict';
+﻿'use strict';
+
+/** 回填 worker：只读连接，只做 SELECT + 纯 JS 计算；写由主线程 applyTopicRows 完成。 */
 
 const { parentPort, workerData } = require('node:worker_threads');
 const { Store } = require('./db');
+const { classify } = require('./topics');
+const { stemOf, keyOf } = require('./text');
 
 let store = null;
 
 async function main() {
-  store = new Store(workerData.dbPath);
-  let batch = Math.max(100, Number(workerData.batch) || 2000);
+  store = new Store(workerData.dbPath, { readOnly: true });
+  if (store.metaGet('topic_v1')) {
+    console.log('[回填] 已完成过（meta.topic_v1 存在），跳过');
+    parentPort.postMessage({ type: 'done', total: 0 });
+    return;
+  }
+  const batch = Math.max(100, Math.min(2000, Number(workerData.batch) || 500));
   let total = 0;
   for (;;) {
-    const used = batch;
-    const t0 = process.hrtime.bigint();
-    const n = store.backfillTopics(used);
-    const ms = Number(process.hrtime.bigint() - t0) / 1e6;
-    total += n;
-    parentPort.postMessage({ type: 'progress', total, n, ms, batch: used });
-    if (ms > 200) {
-      const next = Math.max(200, Math.floor(used / 4));
-      console.log(`[回填] 一批 ${n} 行用时 ${ms.toFixed(0)}ms（含等写锁），下一批降到 ${next} 行`);
-      batch = next;
-    } else if (ms < 50 && batch < 2000) {
-      batch = Math.min(2000, batch * 2);
-    }
-    if (n < used) break;
-    await new Promise((r) => setTimeout(r, 0)); // 让出，别连续霸占写锁
+    const rows = store.pendingTopicRows(batch);
+    if (!rows.length) break;
+    const out = rows.map((r) => ({
+      id: r.id,
+      topic: classify(r.txt || ''),
+      stem: stemOf(r.txt || ''),
+      ntxt: keyOf(r.txt || ''),
+    }));
+    total += out.length;
+    parentPort.postMessage({ type: 'batch', rows: out, total });
+    await new Promise((resolve) => parentPort.once('message', resolve)); // 等主线程写完再取下一批
+    if (rows.length < batch) break;
   }
-  store.metaSet('topic_v1', String(Date.now()));
   parentPort.postMessage({ type: 'done', total });
 }
 
