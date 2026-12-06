@@ -34,7 +34,15 @@ try {
   if (Test-Path $pidFile) {
     $old = 0
     [void][int]::TryParse((Get-Content -Path $pidFile -TotalCount 1 -ErrorAction SilentlyContinue), [ref]$old)
-    if ($old -and $old -ne $PID -and (Get-Process -Id $old -ErrorAction SilentlyContinue)) { exit 0 }
+    # 只看「PID 活着」不可靠：旧 pid 文件可能指向一个被系统回收后复用的进程，
+    # 新托盘一启动就以为「已有实例」并 exit 0，服务端于是看到 code=0 反复重启。
+    # 必须确认那个 PID 真的是本项目的 tray.ps1。
+    if ($old -and $old -ne $PID) {
+      $oldProc = Get-CimInstance Win32_Process -Filter "ProcessId=$old" -ErrorAction SilentlyContinue
+      $isTray = $oldProc -and $oldProc.CommandLine -and ($oldProc.CommandLine -like '*tray.ps1*')
+      if ($isTray) { Write-TrayLog "another tray pid=$old alive, exit"; exit 0 }
+      Write-TrayLog "stale pid file pid=$old (not a tray), take over"
+    }
   }
 } catch { }
 

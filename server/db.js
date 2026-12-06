@@ -5,13 +5,19 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
-const { Worker } = require('node:worker_threads');
+const { Worker, isMainThread } = require('node:worker_threads');
 const { DatabaseSync } = require('node:sqlite');
 const { normalize, stem, keyOf, stemOf, stripMention, stripAffixes, setAffixes, getAffixes } = require('./text');
 const { classify } = require('./topics');
+const { phase } = require('./watchdog');
+const { PH } = require('./phases');
 
 const DATA_DIR = path.join(__dirname, '..', 'data');
 const DB_PATH = process.env.DANMU_DB || path.join(DATA_DIR, 'danmaku.db');
+
+// 检索物化的命中上限：超过就回退到原 SQL，保证计数与分组永远是精确值。
+// 故意不暴露给调用方 —— 让调用方传 cap 会诱使有人按 limit 传小值，直接把快路径关掉。
+const SEARCH_HITS_CAP = Number(process.env.DANMU_SEARCH_HITS_CAP || 50000);
 
 /**
  * 弹幕指纹。斗鱼的 chatmsg 里没有唯一 ID（实测字段只有 uid/nn/txt/cst/level/bnn/bl/brid/col/ic），
@@ -38,6 +44,7 @@ PRAGMA journal_mode = WAL;
 PRAGMA synchronous = NORMAL;
 PRAGMA busy_timeout = 5000;
 PRAGMA temp_store = MEMORY;
+
 
 CREATE TABLE IF NOT EXISTS rooms (
   rid         INTEGER PRIMARY KEY,
@@ -197,9 +204,25 @@ CREATE TABLE IF NOT EXISTS highlights (
 CREATE INDEX IF NOT EXISTS idx_hl_start ON highlights(start_ms);
 `;
 
-function open(dbPath = DB_PATH) {
+function open(dbPath = DB_PATH, { readOnly = false } = {}) {
   fs.mkdirSync(path.dirname(dbPath), { recursive: true });
-  const db = new DatabaseSync(dbPath);
+  const db = readOnly ? new DatabaseSync(dbPath, { readOnly: true }) : new DatabaseSync(dbPath);
+  if (readOnly) {
+    // 只读连接只做查询：不能跑 SCHEMA/迁移/建索引，否则会尝试写库。
+    // busy_timeout 仍然要给：主线程在做库包导入、按日期清理时会持有写事务。
+    db.exec('PRAGMA busy_timeout = 5000;');
+    db.exec('PRAGMA temp_store = MEMORY;');
+    // worker 有独立页缓存，压小一点，避免和一个 850MB 的库叠两份常驻内存。
+    db.exec('PRAGMA cache_size = -8000;');
+    db.exec('PRAGMA mmap_size = 0;');
+    // groupByTerms 的 disp 依赖前后缀表：只读打开也要加载，否则首屏文本会和主进程不一致。
+    try {
+      loadAffixes(db);
+    } catch {
+      /* 空库/新库还没有 meta 表时忽略，调用方会自己处理 */
+    }
+    return db;
+  }
   db.exec(SCHEMA);
 
   // 老库迁移：补 source / ext 两列（CREATE TABLE IF NOT EXISTS 不会改已存在的表）
@@ -377,9 +400,11 @@ function migrateStemV2(db) {
 }
 
 class Store {
-  constructor(dbPath = DB_PATH) {
+  constructor(dbPath = DB_PATH, { readOnly = false } = {}) {
+    phase(PH.STORE_OPEN_BEGIN);
     this.path = dbPath;
-    this.db = open(dbPath);
+    this.readOnly = readOnly;
+    this.db = open(dbPath, { readOnly });
     this._cache = new Map();
     // 用户聚合缓存：/api/users 的 GROUP BY uid 全表扫一次约 3 秒，缓存后按昵称筛选在内存里做。
     this._userIndex = null;
@@ -393,6 +418,8 @@ class Store {
     // /api/stats 的全表统计一次约 0.5 秒；SSE 首包和前端 15 秒刷新都会调，缓存 30 秒。
     this._statsCache = null;
     this._statsAt = 0;
+    this._statsStale = false;
+    this._statsRefreshing = false;
     // 房间汇总也是全表 GROUP BY rid；/api/stats 和 /api/rooms 都会调，和 stats 一起缓存。
     this._roomSummaryCache = null;
     this._roomSummaryAt = 0;
@@ -417,12 +444,14 @@ class Store {
     } catch (err) {
       console.warn(`[画像] SQL 归一化函数不可用，改为 Node 全量兜底：${err.message}`);
     }
+    phase(PH.STORE_OPEN_END);
   }
 
   /** 导入/清理后让下一次 stats() 重新统计，避免缓存显示旧数字。 */
   invalidateStats() {
-    this._statsCache = null;
-    this._statsAt = 0;
+    // 只标记过期，不清空：清空后下一次 stats() 会在请求路径上同步全量扫（冷态 15–25 秒）。
+    if (this._statsCache) this._statsStale = true;
+    else this._statsAt = 0;
     this._roomSummaryCache = null;
     this._roomSummaryAt = 0;
     this._phraseCache.clear();
@@ -446,10 +475,17 @@ class Store {
   }
 
   close() {
-    try {
-      this.db.exec('PRAGMA wal_checkpoint(TRUNCATE)');
-    } catch {
-      /* ignore */
+    this._closed = true;
+    // 只读连接（检索/统计 worker）绝不能做 TRUNCATE checkpoint：
+    // 它会拿写锁等读者，把主线程的 BEGIN IMMEDIATE 堵到 busy_timeout。
+    // 只有主线程的写连接才在关闭时 checkpoint；worker 里做会拿写锁等读者，
+    // 把主线程的首次写事务拖到 busy_timeout（实测 5.45s）。
+    if (!this.readOnly && isMainThread) {
+      try {
+        this.db.exec('PRAGMA wal_checkpoint(TRUNCATE)');
+      } catch {
+        /* ignore */
+      }
     }
     this.db.close();
   }
@@ -587,6 +623,15 @@ class Store {
    * 冲突不是错误，是预期行为。
    */
   insertBatch(rows, { ignore = true } = {}) {
+    phase(PH.INSERT_BEGIN, rows.length);
+    try {
+      return this._insertBatch(rows, { ignore });
+    } finally {
+      phase(PH.INSERT_END);
+    }
+  }
+
+  _insertBatch(rows, { ignore = true } = {}) {
     if (!rows.length) return { attempted: 0, inserted: 0, dupes: 0 };
     this.assertDbFile();
     const ins = this.stmt(
@@ -595,7 +640,10 @@ class Store {
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     );
     let inserted = 0;
+    const w0 = process.hrtime.bigint();
     this.exec('BEGIN IMMEDIATE');
+    const beginMs = Number(process.hrtime.bigint() - w0) / 1e6;
+    phase(PH.W_BEGIN, Math.round(beginMs));
     try {
       for (const r of rows) {
         // 纯表情 / 纯符号的弹幕归一化后是空串，退回原文，否则它既搜不到也算不进潮
@@ -623,7 +671,16 @@ class Store {
         );
         inserted += Number(res.changes) || 0;
       }
+      const rowsMs = Number(process.hrtime.bigint() - w0) / 1e6 - beginMs;
+      phase(PH.W_ROWS, Math.round(rowsMs));
+      const c0 = process.hrtime.bigint();
       this.exec('COMMIT');
+      const commitMs = Number(process.hrtime.bigint() - c0) / 1e6;
+      const totalMs = Number(process.hrtime.bigint() - w0) / 1e6;
+      phase(PH.W_COMMIT, Math.round(commitMs));
+      if (totalMs > 200) {
+        console.log(`[写] insertBatch rows=${rows.length} begin=${beginMs.toFixed(0)}ms rows=${rowsMs.toFixed(0)}ms commit=${commitMs.toFixed(0)}ms total=${totalMs.toFixed(0)}ms`);
+      }
     } catch (err) {
       this.exec('ROLLBACK');
       throw err;
@@ -639,6 +696,7 @@ class Store {
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     );
     let n = 0;
+    const f0 = process.hrtime.bigint();
     this.exec('BEGIN IMMEDIATE');
     try {
       for (const r of rows) {
@@ -659,7 +717,15 @@ class Store {
         );
         n++;
       }
+      const insMs = Number(process.hrtime.bigint() - f0) / 1e6;
+      phase(PH.F_INSERT, Math.round(insMs));
+      const fc0 = process.hrtime.bigint();
       this.exec('COMMIT');
+      const fCommitMs = Number(process.hrtime.bigint() - fc0) / 1e6;
+      const fTotalMs = Number(process.hrtime.bigint() - f0) / 1e6 + delMs;
+      if (fTotalMs > 200) {
+        console.log(`[写] rebuildFloods events=${n} delete=${delMs.toFixed(0)}ms loop=${insMs.toFixed(0)}ms commit=${fCommitMs.toFixed(0)}ms total=${fTotalMs.toFixed(0)}ms`);
+      }
     } catch (err) {
       this.exec('ROLLBACK');
       throw err;
@@ -680,7 +746,21 @@ class Store {
    *
    * 这样既覆盖了跨桶的潮（[t,t+10) 与 [t-5,t+5) 两个窗口都会评估），又不用全量滑动重算。
    */
-  rebuildFloods({
+  rebuildFloods(opts = {}) {
+    phase(PH.FLOOD_BEGIN, Number(opts && opts.rid) || 0);
+    try {
+      const r = this._computeFloodEvents(opts);
+      return this._applyFloodEvents(r);
+    } finally {
+      phase(PH.FLOOD_END);
+    }
+  }
+
+  /**
+   * 只读一半：候选桶扫描 + 窗口探测 + 合并。慢的时候全在这里，worker 线程跑它，
+   * 主线程只等结果；不写任何表。
+   */
+  _computeFloodEvents({
     rid = 0,
     since = 0,
     binMs = 5000,
@@ -690,14 +770,14 @@ class Store {
     gapMs = 60000,
     maxDurMs = 300000,
   } = {}) {
-    const scanFrom = Number(since) - maxDurMs; // 往前多扫一个「最长事件」，避免边界上的事件被截断
+    const scanFrom = Number(since) - maxDurMs;
     const where = ["kind = 'chat'", 'cst >= ?', "ntxt != ''"];
     const args = [scanFrom];
     if (rid) {
       where.push('rid = ?');
       args.push(Number(rid));
     }
-    // 第一段：纯计数的候选桶（阈值取一半，避免桶边界把窗口劈开后漏检）
+    const scan0 = process.hrtime.bigint();
     const cand = this.db
       .prepare(
         `SELECT rid, ntxt, CAST(cst / ${Number(binMs)} AS INTEGER) AS b, COUNT(*) AS c
@@ -706,27 +786,28 @@ class Store {
          HAVING c >= ${Math.max(3, Math.ceil(Number(minCount) / 2))}`
       )
       .all(...args);
-    if (!cand.length) {
-      if (rid) this.db.prepare('DELETE FROM flood_events WHERE event_start >= ? AND rid = ?').run(scanFrom, Number(rid));
-      else this.db.prepare('DELETE FROM flood_events WHERE event_start >= ?').run(scanFrom);
-      return { events: 0, candidates: 0 };
-    }
+    const scanMs = Number(process.hrtime.bigint() - scan0) / 1e6;
+    phase(PH.F_SCAN, Math.round(scanMs));
+    if (!cand.length) return { events: [], candidates: 0, scanFrom, rid, minCount, stats: { scanMs, probeMs: 0, n: 0 } };
 
-    // 第二段：对候选桶评估它的两个滑动窗口，精确算 distinct uid
     const probe = this.db.prepare(
       `SELECT COUNT(*) AS c, COUNT(DISTINCT uid) AS u, MIN(cst) AS f, MAX(cst) AS t
        FROM messages
        WHERE rid = ? AND ntxt = ? AND kind = 'chat' AND cst >= ? AND cst < ?`
     );
+    const probe0 = process.hrtime.bigint();
     const hits = new Map();
     const seenWin = new Set();
+    const probeTimes = [];
     for (const c of cand) {
       const base = c.b * binMs;
       for (const start of [base - binMs, base]) {
         const key = `${c.rid}|${c.ntxt}|${start}`;
         if (seenWin.has(key)) continue;
         seenWin.add(key);
+        const p0 = process.hrtime.bigint();
         const win = probe.get(c.rid, c.ntxt, start, start + windowMs);
+        probeTimes.push(Number(process.hrtime.bigint() - p0) / 1e6);
         if (!win || win.c < minCount || win.u < minUsers) continue;
         const gk = `${c.rid}|${c.ntxt}`;
         const arr = hits.get(gk) || [];
@@ -734,8 +815,9 @@ class Store {
         hits.set(gk, arr);
       }
     }
+    const probeMs = Number(process.hrtime.bigint() - probe0) / 1e6;
+    phase(PH.F_PROBE, Math.round(probeMs));
 
-    // 合并相邻窗口：间隔 ≤ gapMs 且总时长 ≤ maxDurMs 才算同一次潮
     const events = [];
     for (const [gk, wins] of hits) {
       const [r, phrase] = gk.split('|');
@@ -750,7 +832,27 @@ class Store {
       for (const m of merged) events.push({ rid: Number(r), phrase, s: m.s, e: m.e });
     }
 
-    // 事件的真实条数/人数要按整段重算（窗口有重叠，不能相加）
+    const sorted = probeTimes.slice().sort((a, b) => a - b);
+    const q = (p) => (sorted.length ? sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * p))] : 0);
+    const stats = {
+      scanMs,
+      probeMs,
+      n: probeTimes.length,
+      p50: q(0.5),
+      p90: q(0.9),
+      p99: q(0.99),
+      max: sorted.length ? sorted[sorted.length - 1] : 0,
+    };
+    if (probeMs > 200 || scanMs > 200) {
+      console.log(
+        `[潮] flood probes n=${stats.n} p50=${stats.p50.toFixed(2)}ms p90=${stats.p90.toFixed(2)}ms p99=${stats.p99.toFixed(2)}ms max=${stats.max.toFixed(2)}ms total=${probeMs.toFixed(0)}ms scan=${scanMs.toFixed(0)}ms cand=${cand.length}`
+      );
+    }
+    return { events, candidates: cand.length, scanFrom, rid, minCount, stats };
+  }
+
+  /** 写一半：短事务，只做 DELETE + 36 行 INSERT；必须在主线程（唯一写者）。 */
+  _applyFloodEvents({ events = [], scanFrom = 0, rid = 0, candidates = 0, minCount = 6 } = {}) {
     const stat = this.db.prepare(
       `SELECT COUNT(*) AS c, COUNT(DISTINCT uid) AS u, MIN(cst) AS f
        FROM messages WHERE rid = ? AND ntxt = ? AND kind = 'chat' AND cst >= ? AND cst < ?`
@@ -762,10 +864,11 @@ class Store {
     );
 
     // 无条件清掉扫描窗口内的旧事件：不能只清「scanFrom 之后还有弹幕的 rid」。
-    // 尾部被整段删空的房间不在子查询里，旧事件会留下来变成幽灵事件。
-    // 指定 rid 时只清这个房间，避免单房间清理误删其他房间的潮事件。
+    const del0 = process.hrtime.bigint();
     if (rid) this.db.prepare('DELETE FROM flood_events WHERE event_start >= ? AND rid = ?').run(scanFrom, Number(rid));
     else this.db.prepare('DELETE FROM flood_events WHERE event_start >= ?').run(scanFrom);
+    const delMs = Number(process.hrtime.bigint() - del0) / 1e6;
+    phase(PH.F_DELETE, Math.round(delMs));
 
     const ins = this.stmt(
       `INSERT OR REPLACE INTO flood_events
@@ -776,6 +879,7 @@ class Store {
     for (const r of this.db.prepare('SELECT rid, name FROM rooms').all()) roomName.set(Number(r.rid), r.name);
 
     let n = 0;
+    const f0 = process.hrtime.bigint();
     this.exec('BEGIN IMMEDIATE');
     try {
       for (const ev of events) {
@@ -804,7 +908,11 @@ class Store {
       this.exec('ROLLBACK');
       throw err;
     }
-    return { events: n, candidates: cand.length };
+    const applyMs = Number(process.hrtime.bigint() - f0) / 1e6;
+    if (delMs > 200 || applyMs > 200) {
+      console.log(`[潮] flood apply delete=${delMs.toFixed(0)}ms insert=${applyMs.toFixed(0)}ms events=${n}`);
+    }
+    return { events: n, candidates };
   }
 
   listFloods({ rid = 0, from = 0, to = 0, limit = 30, topic = '' } = {}) {
@@ -1044,20 +1152,37 @@ class Store {
     if (!fresh && this._roomSummaryCache && now - this._roomSummaryAt < 30000) {
       return this._roomSummaryCache.map((r) => ({ ...r }));
     }
-    this._roomSummaryCache = this.db
-      .prepare(
-        `SELECT rid, MAX(room_name) AS name, COUNT(*) AS n, MAX(cst) AS last,
-                SUM(CASE WHEN source = 'vod' THEN 1 ELSE 0 END) AS vod
-         FROM messages GROUP BY rid`
-      )
-      .all()
-      .map((r) => ({
-        rid: Number(r.rid),
-        name: r.name || '',
-        n: Number(r.n) || 0,
-        last: Number(r.last) || 0,
-        vodOnly: Number(r.n) > 0 && Number(r.vod) === Number(r.n),
-      }));
+    // 只扫 (rid, cst) 覆盖索引，不碰表：原写法要读 room_name/source，必然全表扫（冷态 16 秒）。
+    // 房间名从 rooms 表取；source='vod' 的判定先不做（等确认它显示在哪再用别的办法）。
+    const rows = this.db
+      .prepare('SELECT rid, COUNT(*) AS n, MAX(cst) AS last FROM messages GROUP BY rid')
+      .all();
+    const names = new Map(
+      this.db
+        .prepare('SELECT rid, name FROM rooms')
+        .all()
+        .map((r) => [Number(r.rid), r.name || ''])
+    );
+    // rooms 表里没有的房间（被删/归档）再按 rid 取一条最近的名字：走索引，1 行，不扫全表。
+    const nameOf = (rid) => {
+      const hit = names.get(rid);
+      if (hit) return hit;
+      try {
+        const row = this.db
+          .prepare("SELECT room_name FROM messages WHERE rid = ? AND room_name IS NOT NULL AND room_name <> '' ORDER BY cst DESC LIMIT 1")
+          .get(rid);
+        return row ? row.room_name : '';
+      } catch {
+        return '';
+      }
+    };
+    this._roomSummaryCache = rows.map((r) => ({
+      rid: Number(r.rid),
+      name: nameOf(Number(r.rid)),
+      n: Number(r.n) || 0,
+      last: Number(r.last) || 0,
+      vodOnly: false,
+    }));
     this._roomSummaryAt = now;
     return this._roomSummaryCache.map((r) => ({ ...r }));
   }
@@ -1178,6 +1303,59 @@ class Store {
   // ---------- 查询 ----------
 
   /**
+   * 把一次检索的全部命中物化到 temp.hits，供计数和分组共用一次全表扫。
+   *
+   * 为什么要物化：检索的 WHERE 是 instr(ntxt, ?) > 0，走不了索引。原来
+   * countSearchTerms 扫一遍、groupByTerms 的两条 SQL 各扫一遍，同一批命中被扫三次。
+   * 物化后只扫一次，后面都在临时表上做小查询。
+   *
+   * 命中超过 SEARCH_HITS_CAP 时**不截断数据**，而是返回 truncated 让调用方回退到原 SQL：
+   * 「50000+ / 样本」这类降级会静默改变计数和分组，检索结果宁可慢也不能变。
+   */
+  buildHits(terms, { rid, from, to, cap = SEARCH_HITS_CAP } = {}) {
+    const list = (terms || []).map(String).filter((t) => t);
+    this.dropHits();
+    const args = [...list];
+    // 词表为空也建一张空表：调用方随后会以 hits:true 查计数/分组，
+    // 表不存在会直接报 "no such table"，比返回 0 条更糟。
+    const where = list.length ? [`(${list.map(() => 'instr(ntxt, ?) > 0').join(' OR ')})`] : ['0'];
+    if (rid) {
+      where.push('rid = ?');
+      args.push(Number(rid));
+    }
+    if (from) {
+      where.push('cst >= ?');
+      args.push(Number(from));
+    }
+    if (to) {
+      where.push('cst <= ?');
+      args.push(Number(to));
+    }
+    // 列要覆盖 searchMessages / countSearchTerms / groupByTerms 读取的全部字段：
+    // brid 只被 searchMessages 用、stem 只被 groupByTerms 用，漏一个就是静默少字段。
+    // 这里**不加** kind='chat'，与 searchMessages、countSearchTerms 保持一致；
+    // 分组只要聊天弹幕，由 groupByTerms 在临时表上再筛。
+    this.db
+      .prepare(
+        `CREATE TEMP TABLE hits AS
+         SELECT id, rid, room_name, uid, nn, txt, ntxt, stem, cst, level, bnn, bl, brid, kind, source
+         FROM messages WHERE ${where.join(' AND ')} LIMIT ${Number(cap) + 1}`
+      )
+      .run(...args);
+    const n = Number(this.db.prepare('SELECT COUNT(*) AS c FROM hits').get().c) || 0;
+    return { truncated: n > Number(cap), n };
+  }
+
+  /** 物化表用完就删：同一连接上残留的 temp.hits 会让下一次请求读到上一次的数据。 */
+  dropHits() {
+    try {
+      this.db.exec('DROP TABLE IF EXISTS temp.hits');
+    } catch {
+      /* 临时表本来就不存在时忽略 */
+    }
+  }
+
+  /**
    * 关键词检索（归一化子串匹配）。
    * @param {string[]} terms 归一化后的检索词
    */
@@ -1212,31 +1390,37 @@ class Store {
    * 按句子聚合召回结果：同一句话（stem 相同）只出一行，带上「多少条 / 多少人 / 首末时间」。
    * 弹幕潮里 24 个人刷同一句，逐条列出来没有信息量——列表该按句收敛，证据再展开。
    */
-  groupByTerms(terms, { rid, from, to, limit = 40 } = {}) {
-    if (!terms.length) return [];
+  groupByTerms(terms, { rid, from, to, limit = 40, hits = false } = {}) {
+    if (!hits && !terms.length) return [];
     const where = [];
     const args = [];
-    where.push(`(${terms.map(() => 'instr(ntxt, ?) > 0').join(' OR ')})`);
-    for (const t of terms) args.push(String(t));
-    where.push("kind = 'chat'");
-    if (rid) {
-      where.push('rid = ?');
-      args.push(Number(rid));
-    }
-    if (from) {
-      where.push('cst >= ?');
-      args.push(Number(from));
-    }
-    if (to) {
-      where.push('cst <= ?');
-      args.push(Number(to));
+    const source = hits ? 'hits' : 'messages';
+    if (hits) {
+      // buildHits 不过滤 kind（与 searchMessages 一致）；分组只要聊天弹幕，在这里补。
+      where.push("kind = 'chat'");
+    } else {
+      where.push(`(${terms.map(() => 'instr(ntxt, ?) > 0').join(' OR ')})`);
+      for (const t of terms) args.push(String(t));
+      where.push("kind = 'chat'");
+      if (rid) {
+        where.push('rid = ?');
+        args.push(Number(rid));
+      }
+      if (from) {
+        where.push('cst >= ?');
+        args.push(Number(from));
+      }
+      if (to) {
+        where.push('cst <= ?');
+        args.push(Number(to));
+      }
     }
     // 组 = 房间 + 说法。同一句话在两个房间刷，分别成行，统计不混。
     const groups = this.db
       .prepare(
         `SELECT rid, COALESCE(NULLIF(stem, ''), txt) AS g, COUNT(*) AS n, COUNT(DISTINCT uid) AS u,
                 MIN(cst) AS f, MAX(cst) AS l
-         FROM messages WHERE ${where.join(' AND ')}
+         FROM ${source} WHERE ${where.join(' AND ')}
          GROUP BY rid, g ORDER BY n DESC, l DESC LIMIT ?`
       )
       .all(...args, Math.min(Number(limit) || 40, 200));
@@ -1261,7 +1445,7 @@ class Store {
                       PARTITION BY rid, COALESCE(NULLIF(stem, ''), txt)
                       ORDER BY cst ASC, id ASC
                     ) AS rn_first
-             FROM messages WHERE ${where.join(' AND ')}
+             FROM ${source} WHERE ${where.join(' AND ')}
            ) WHERE rn_sample = 1 OR rn_first = 1`
         )
         .all(...args);
@@ -1702,7 +1886,7 @@ class Store {
    * 原来调用 countByTerms 三次，每次都是一遍 ntxt LIKE 全表扫（实测 386ms）；
    * 合并成一条 CASE SUM 后只扫一遍。
    */
-  countSearchTerms({ exact, synonyms = [], cooccur = [], rid, from, to } = {}) {
+  countSearchTerms({ exact, synonyms = [], cooccur = [], rid, from, to, hits = false } = {}) {
     if (!exact) return { exact: 0, synonym: 0, cooccur: 0 };
     const args = [];
     const hitAny = (terms) => {
@@ -1719,27 +1903,34 @@ class Store {
       );
     };
     // 每个词只查一次，放进 CTE 算标志位，再在外面 SUM；不要重复扫。
+    // 注意：exactA/synA/coocA 在下面 SQL 里各**只出现一次**。同一个表达式展开两次
+    // 会让占位符数量与 args 错位，SQLite 按出现顺序编号、缺的参数变 NULL，
+    // NOT NULL 落到 ELSE —— 表现为某一路计数恒为 0，且不报错。
     const exactA = hitAny([exact]);
     const synA = hitAny(synonyms);
     const coocA = hitAny(cooccur);
     const where = [];
-    if (rid) {
-      where.push('rid = ?');
-      args.push(Number(rid));
+    // hits 里的 rid/from/to 在建表时已经过滤过，这里不能再加一遍（参数会错位）。
+    if (!hits) {
+      if (rid) {
+        where.push('rid = ?');
+        args.push(Number(rid));
+      }
+      if (from) {
+        where.push('cst >= ?');
+        args.push(Number(from));
+      }
+      if (to) {
+        where.push('cst <= ?');
+        args.push(Number(to));
+      }
     }
-    if (from) {
-      where.push('cst >= ?');
-      args.push(Number(from));
-    }
-    if (to) {
-      where.push('cst <= ?');
-      args.push(Number(to));
-    }
+    const source = hits ? 'hits' : 'messages';
     const whereSql = where.length ? 'WHERE ' + where.join(' AND ') : '';
     // 只有精确词时不必算另外两路标志位；单独 COUNT 比 CTE 快一倍。
     if (!synonyms.length && !cooccur.length) {
       const row = this.db
-        .prepare(`SELECT COUNT(*) AS exact_n FROM messages WHERE ${[exactA, ...where].join(' AND ')}`)
+        .prepare(`SELECT COUNT(*) AS exact_n FROM ${source} WHERE ${[exactA, ...where].join(' AND ')}`)
         .get(...args);
       return { exact: Number(row.exact_n) || 0, synonym: 0, cooccur: 0 };
     }
@@ -1750,7 +1941,7 @@ class Store {
              CASE WHEN ${exactA} THEN 1 ELSE 0 END AS e,
              CASE WHEN ${synA} THEN 1 ELSE 0 END AS s,
              CASE WHEN ${coocA} THEN 1 ELSE 0 END AS c
-           FROM messages ${whereSql}
+           FROM ${source} ${whereSql}
          )
          SELECT
            SUM(e) AS exact_n,
@@ -1764,6 +1955,37 @@ class Store {
       synonym: Number(row.syn_n) || 0,
       cooccur: Number(row.cooc_n) || 0,
     };
+  }
+
+  /**
+   * 一次扫描返回每个词的真实命中数（共现降频用）。
+   * 只在 buildHits 截断时才调用，正常检索不走这里。
+   */
+  countTerms(terms, { rid, from, to } = {}) {
+    const list = (terms || []).map(String).filter(Boolean);
+    if (!list.length) return [];
+    const args = [];
+    const sums = list.map((term, i) => {
+      args.push(term);
+      return `SUM(CASE WHEN instr(ntxt, ?) > 0 THEN 1 ELSE 0 END) AS t${i}`;
+    });
+    const where = [];
+    if (rid) {
+      where.push('rid = ?');
+      args.push(Number(rid));
+    }
+    if (from != null) {
+      where.push('cst >= ?');
+      args.push(Number(from));
+    }
+    if (to != null) {
+      where.push('cst <= ?');
+      args.push(Number(to));
+    }
+    const row = this.db
+      .prepare(`SELECT ${sums.join(', ')} FROM messages${where.length ? ' WHERE ' + where.join(' AND ') : ''}`)
+      .get(...args);
+    return list.map((term, i) => ({ term, n: Number(row[`t${i}`]) || 0 }));
   }
 
   /** 某段时间窗口内的弹幕（共现分析用） */
@@ -2278,13 +2500,53 @@ class Store {
   }
 
   stats({ fresh = false } = {}) {
+    phase(PH.STATS_BEGIN);
+    try {
+      return this._stats({ fresh });
+    } finally {
+      phase(PH.STATS_END);
+    }
+  }
+
+  _stats({ fresh = false } = {}) {
     const now = Date.now();
-    if (!fresh && this._statsCache && now - this._statsAt < 30000) {
+    if (!fresh && this._statsCache) {
+      if (!this._statsStale && now - this._statsAt < 30000) return { ...this._statsCache };
+      // 过期：先把旧值给出去，后台再算。请求路径不再等这条慢查询。
+      // 注意：node:sqlite 是同步的，后台刷新仍会占主线程一会儿；真正不阻塞要等 worker。
+      this._refreshStatsSoon();
       return { ...this._statsCache };
     }
-    const m = this.db
-      .prepare('SELECT COUNT(*) AS total, COUNT(DISTINCT uid) AS users, MIN(cst) AS first, MAX(cst) AS last FROM messages')
-      .get();
+    return this._computeStats();
+  }
+
+  _refreshStatsSoon() {
+    if (this._statsRefreshing) return;
+    this._statsRefreshing = true;
+    setImmediate(() => {
+      if (this._closed) {
+        this._statsRefreshing = false;
+        return;
+      }
+      try {
+        this._computeStats();
+      } catch (err) {
+        console.log(`[统计] 后台刷新失败：${err.message}`);
+      } finally {
+        this._statsRefreshing = false;
+      }
+    });
+  }
+
+  _computeStats() {
+    const now = Date.now();
+    // 拆成三条：合并写法会建 TEMP B-TREE 做 DISTINCT，冷页时比三条分开慢得多。
+    phase(PH.STATS_Q1);
+    const total = this.db.prepare('SELECT COUNT(*) AS total FROM messages').get();
+    phase(PH.STATS_Q2);
+    const users = this.db.prepare('SELECT COUNT(DISTINCT uid) AS users FROM messages').get();
+    phase(PH.STATS_Q3);
+    const range = this.db.prepare('SELECT MIN(cst) AS first, MAX(cst) AS last FROM messages').get();
     const today = this.db
       .prepare(
         `SELECT COUNT(*) AS n FROM messages
@@ -2296,8 +2558,16 @@ class Store {
     // WAL 里可能还有没 checkpoint 的页，按 -wal 文件补上，避免界面显示偏小
     const wal = `${file}-wal`;
     const walSize = fs.existsSync(wal) ? fs.statSync(wal).size : 0;
-    this._statsCache = { ...m, today: today.n, dbBytes: size + walSize };
+    this._statsCache = {
+      total: total.total,
+      users: users.users,
+      first: range.first,
+      last: range.last,
+      today: today.n,
+      dbBytes: size + walSize,
+    };
     this._statsAt = now;
+    this._statsStale = false;
     return { ...this._statsCache };
   }
 
@@ -2396,7 +2666,9 @@ class Store {
     // 看点跟着弹幕一起过期，否则清完弹幕还留着一堆跳不过去的看点
     this.db.prepare('DELETE FROM highlights WHERE start_ms < ?').run(cutoff);
     // PASSIVE 不阻塞读；TRUNCATE 要求没有读者，挂机时很难满足，容易直接报 busy。
+    phase(PH.CHECKPOINT_BEGIN);
     this.db.exec('PRAGMA wal_checkpoint(PASSIVE)');
+    phase(PH.CHECKPOINT_END);
     // 删掉整段数据后，全时段榜/用户搜索也必须失效；空房间的 msg_count 归零。
     this.zeroEmptyRoomCounts();
     this.invalidateUserIndex();
@@ -2538,7 +2810,9 @@ class Store {
         stopped = true;
         break;
       }
+      phase(PH.PRUNE_BATCH_BEGIN, removed);
       const n = Number(del.run(...args).changes) || 0;
+      phase(PH.PRUNE_BATCH_END);
       if (!n) break;
       removed += n;
       if (typeof onProgress === 'function') {
@@ -2593,12 +2867,21 @@ class Store {
     let floodChanged = 0;
     if (!stopped && floodMode !== 'none') {
       if (floodMode === 'tail') {
-        // 尾部清理会删掉 f 之后的所有弹幕，先把这一段的潮事件整段清掉；
-        // 正常完成时只需重建最近 24 小时（活跃窗口），避免「删 90 天」变成全量重算；
-        // 取消/中断时消息还在，必须从 f 全量重建，保证事件与剩余消息一致。
+        // 清理会删掉 f 之后的所有弹幕，先把这一段的潮事件整段清掉。
+        // 正常完成时只重建最近 24 小时（活跃窗口），避免「删 90 天」变成全量重算。
+        // 取消/中断时消息还在，但也不能从 f 全量重建：1.6M 库一次全量要 4 分钟，
+        // 主线程会整段冻住（实测 263s）。这里同样夹到最近 24 小时，并明确告警——
+        // 代价是 f 到 24 小时前的那段潮事件缺失，下次增量会补回来。
         if (r) this.db.prepare('DELETE FROM flood_events WHERE event_start >= ? AND rid = ?').run(f, r);
         else this.db.prepare('DELETE FROM flood_events WHERE event_start >= ?').run(f);
-        const since = stopped ? f : Math.max(f, Date.now() - 24 * 3600 * 1000);
+        const recent = Math.max(f, Date.now() - 24 * 3600 * 1000);
+        if (stopped) {
+          console.warn(
+            `[清理] 已在区间内取消，弹幕潮只重建最近 24 小时（从 ${new Date(recent).toLocaleString('zh-CN', { hour12: false })} 起），` +
+              `更早的事件留待下次增量重建`
+          );
+        }
+        const since = recent;
         this.rebuildFloods({ since, rid: r });
         floodChanged = 1;
       } else {
@@ -2607,7 +2890,9 @@ class Store {
       if (typeof onProgress === 'function') onProgress({ phase: 'flood', changed: floodChanged });
     }
 
+    phase(PH.CHECKPOINT_BEGIN);
     this.db.exec('PRAGMA wal_checkpoint(PASSIVE)');
+    phase(PH.CHECKPOINT_END);
     if (removed || dupesRemoved || highlightsRemoved) this.invalidateUserIndex();
     this.invalidateStats();
     if (typeof onProgress === 'function') {
@@ -2631,6 +2916,15 @@ class Store {
    * 导致纯表情弹幕检索不到、也算不进弹幕潮）。每次最多 limit 行，由调用方循环到返回 0。
    */
   backfillTopics(limit = 4000) {
+    phase(PH.BACKFILL_BEGIN, limit);
+    try {
+      return this._backfillTopics(limit);
+    } finally {
+      phase(PH.BACKFILL_END);
+    }
+  }
+
+  _backfillTopics(limit = 4000) {
     const rows = this.db
       .prepare(
         `SELECT id, txt FROM messages

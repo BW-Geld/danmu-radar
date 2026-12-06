@@ -130,6 +130,18 @@
       moreDays: '…',
     },
 
+    /** 检索服务不可用时的提示（`/api/search` 返回 503，前端直接显示） */
+    SEARCH: {
+      timeout: '检索超时，请缩小时间范围后重试',
+      unavailable: '检索暂不可用，请稍后重试',
+      queueTimeout: '检索排队超时，请稍后重试',
+      busy: '检索忙，请稍后重试',
+      cooccurShort: '本地语料还太短，时间窗几乎覆盖全库，共现统计还不成立；继续采集几小时后再试',
+      cooccurFew: '命中太少，暂无法挖掘强相关词',
+      cooccurTooFewHits: '命中不足 5 条，暂不做强相关扩展',
+      cooccurDropped: '已剔除 {n} 个高频常见短语，避免把抽奖口播算进结果',
+    },
+
     /** 填 {key} 占位符；缺失的键原样保留，方便测试发现漏填 */
     fill(tpl, vars) {
       return String(tpl == null ? '' : tpl).replace(/\{(\w+)\}/g, (all, key) =>

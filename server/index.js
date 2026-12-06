@@ -14,6 +14,9 @@ const { Store } = require('./db');
 const { Collector } = require('./collector');
 const { normalize } = require('./text');
 const analysis = require('./analysis');
+const searchService = require('./search-service');
+const statsService = require('./stats-service');
+const floodService = require('./flood-service');
 const lexicon = require('./lexicon');
 const vod = require('./vod');
 const douyu = require('./douyu');
@@ -23,7 +26,8 @@ const { PRESETS } = require('./affixes');
 const COPY = require('../shared/copy');
 const startupGuard = require('./startup-guard');
 const timing = require('./timing');
-const { startWatchdog } = require('./watchdog');
+const { startWatchdog, phase } = require('./watchdog');
+const { PH } = require('./phases');
 
 const HOST = process.env.DANMU_HOST || '127.0.0.1';
 const PORT = Number(process.env.DANMU_PORT || 7788);
@@ -65,7 +69,9 @@ process.on('exit', () => {
     /* ignore */
   }
 });
-const watchdog = startWatchdog(path.join(startupGuard.dataDir(), 'freeze.log'));
+const watchdog = startWatchdog(path.join(startupGuard.dataDir(), 'freeze.log'), {
+  dbPath: process.env.DANMU_DB || path.join(startupGuard.dataDir(), 'danmaku.db'),
+});
 timing.logParent();
 timing.mark('before-store');
 const store = new Store();
@@ -77,6 +83,15 @@ const DRY_RUN = process.env.DANMU_DRY === '1';
 // 临时实例（7799/包冒烟）用：不碰系统托盘，避免 killTrayProcesses() 误杀 live 的托盘
 const NO_TRAY = process.env.DANMU_NO_TRAY === '1';
 let noTrayLogged = false;
+
+/**
+ * 清检索/画像缓存：检索缓存整体在 worker 里，主线程只清自己那份画像缓存。
+ * 所有「库内容变了」的路径（导入、清理、派生重建）都必须走这里。
+ */
+function clearSearchCaches() {
+  analysis.clearCaches();
+  searchService.invalidate();
+}
 
 // ---------------------------------------------------------------- 界面偏好
 // 时间线选区这类「应该跨窗口一致」的小状态放服务端，而不是 localStorage：
@@ -204,7 +219,7 @@ async function autoPrune() {
     const removed = await store.prune(RETENTION_DAYS);
     store.metaSet('last_prune_at', String(Date.now()));
     if (removed > 0) {
-      analysis.clearCaches();
+      clearSearchCaches();
       console.log(`[维护] 自动清理 ${removed} 条超过 ${RETENTION_DAYS} 天的弹幕`);
     }
   } catch (err) {
@@ -339,16 +354,19 @@ function autoFloods() {
   }
   floodBusy = true;
   const startedAt = Date.now();
-  try {
-    const r = timing.timedSync('rebuildFloods', () => store.rebuildFloods({ since: Date.now() - 20 * 60000 }));
-    if (r.events) console.log(`[维护] 弹幕潮事件 ${r.events} 个（候选桶 ${r.candidates}）`);
-  } catch (err) {
-    console.warn(`[维护] 弹幕潮重建失败：${err.message}`);
-  } finally {
-    floodBusy = false;
-    const ms = Date.now() - startedAt;
-    if (ms >= 1000) console.log(`[维护] 弹幕潮重建耗时 ${ms}ms`);
-  }
+  // 慢读在 worker 里；主线程只做最后的 DELETE + 36 行 INSERT（短事务，唯一写者）。
+  floodService
+    .compute({ dbPath: store.path, opts: { since: Date.now() - 20 * 60000 } })
+    .then((r) => {
+      const w = store._applyFloodEvents(r);
+      if (w.events) console.log(`[维护] 弹幕潮事件 ${w.events} 个（候选桶 ${r.candidates}）`);
+    })
+    .catch((err) => console.warn(`[维护] 弹幕潮重建失败：${err.message}`))
+    .finally(() => {
+      floodBusy = false;
+      const ms = Date.now() - startedAt;
+      if (ms >= 1000) console.log(`[维护] 弹幕潮重建耗时 ${ms}ms`);
+    });
 }
 
 setTimeout(() => {
@@ -739,13 +757,7 @@ function json(res, code, obj) {
 }
 
 // ---------------------------------------------------------------- CSV 导出
-
-const CSV_HEAD = ['时间', '房间', 'UID', '昵称', '等级', '粉丝牌', '来源', '命中', '内容'];
-
-function csvCell(v) {
-  const s = String(v == null ? '' : v);
-  return /[",\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
-}
+// 表头/转义在 server\csv.js，和检索 worker 共用同一份；这里只剩写响应。
 
 /** 文件名里的时间戳，例如 20261104-1650 */
 function stamp() {
@@ -858,47 +870,22 @@ function pruneDbBackups(currentDir) {
   }
 }
 
-/** 加 BOM，Excel 直接双击打开中文不乱码 */
-async function sendCsv(res, filename, rows) {
+/** 写 worker 拼好的整份 CSV：按 1MB 切片写，避免一次 write 大字符串把背压绕过去。 */
+async function sendCsvText(res, filename, text) {
   res.writeHead(200, {
     'content-type': 'text/csv; charset=utf-8',
     'content-disposition': `attachment; filename="${filename}"`,
     'cache-control': 'no-store',
   });
-  // 分块写出，避免把所有行再拼成一个巨大的字符串；客户端断开就停。
-  const write = async (s) => {
-    if (res.destroyed || res.writableEnded) return false;
-    if (!res.write(s)) {
+  const body = String(text || '');
+  const step = 1024 * 1024;
+  for (let i = 0; i < body.length; i += step) {
+    if (res.destroyed || res.writableEnded) return;
+    if (!res.write(body.slice(i, i + step))) {
       await Promise.race([once(res, 'drain'), once(res, 'close')]);
-      if (res.destroyed) return false;
-    }
-    return true;
-  };
-  if (!(await write('\uFEFF' + CSV_HEAD.join(',') + '\r\n'))) return;
-  let chunk = [];
-  for (const r of rows) {
-    chunk.push(
-      [
-        new Date(Number(r.cst) || 0).toLocaleString('zh-CN', { hour12: false }),
-        r.room_name,
-        r.uid,
-        r.nn,
-        r.level,
-        r.bnn ? `${r.bnn}${r.bl ? ' ' + r.bl : ''}` : '',
-        r.source === 'vod' ? '录播' : '直播',
-        r.hitType || '',
-        r.txt,
-      ]
-        .map(csvCell)
-        .join(',')
-    );
-    if (chunk.length >= 500) {
-      if (!(await write(chunk.join('\r\n') + '\r\n'))) return;
-      chunk = [];
     }
   }
-  if (chunk.length && (await write(chunk.join('\r\n') + '\r\n'))) res.end();
-  else if (!res.writableEnded) res.end();
+  if (!res.writableEnded) res.end();
 }
 
 /** 把请求体流式落盘，避免 512MB 库包先整块进内存。 */
@@ -989,13 +976,19 @@ async function handleApi(req, res, url) {
   // 概览
   if (p === '/stats' && req.method === 'GET') {
     // stats() 已经算过 first/last/total；coverage 再扫一遍全表等于让缓存白做。
-    const s = store.stats();
+    const s = statsService.get();
+    phase(PH.COVERAGE_BEGIN);
+    const coverage = store.coverage({ known: s });
+    phase(PH.COVERAGE_END);
+    phase(PH.ROOMS_BEGIN);
+    const rooms = roomListFull();
+    phase(PH.ROOMS_END);
     return json(res, 200, {
       ok: true,
       ...s,
-      coverage: store.coverage({ known: s }),
+      coverage,
       runtime: runtimeInfo(),
-      rooms: roomListFull(),
+      rooms,
     });
   }
 
@@ -1181,7 +1174,7 @@ async function handleApi(req, res, url) {
     const g = (q.get('stem') || q.get('txt') || '').trim();
     if (!g) return json(res, 400, { ok: false, error: '缺少 stem' });
     if (g.length > 200) return json(res, 400, { ok: false, error: '内容太长（最多 200 字）' });
-    const rawLimit = Number(q.get('limit'));
+    const rawLimit = q.get('limit') == null ? NaN : Number(q.get('limit'));
     const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(Math.floor(rawLimit), 100)) : 20;
     return json(res, 200, {
       ok: true,
@@ -1294,7 +1287,7 @@ async function handleApi(req, res, url) {
     if (pid) {
       const exists = await probeAppWindow(pid);
       if (exists && (await focusAppWindow(pid))) {
-        ensureTray();
+        await ensureTray();
         return reply('focused');
       }
       if (!exists) clearAppWindowState(pid);
@@ -1302,7 +1295,7 @@ async function handleApi(req, res, url) {
     // 没有独立窗口，但可能已经在浏览器标签里开着（标题含「弹幕雷达」）：把它叫出来就行，
     // 不要再启动一次浏览器——提权/普通权限混用时，再启动一次会弹 Windows 的「Edge 未响应」权限提示。
     if (await focusAnyWindow()) {
-      ensureTray();
+      await ensureTray();
       return reply('tab-focused');
     }
     if (await openAppWindow()) return reply('app');
@@ -1332,7 +1325,7 @@ async function handleApi(req, res, url) {
         /* ignore */
       }
     }
-    const tray = ensureTray();
+    const tray = await ensureTray();
     // closedWindow 告诉前端：独立窗口已经被我们关掉了；false 说明用户是在浏览器标签里看的，
     // 那个标签页得他自己关（脚本没法保证 window.close() 生效）。
     return json(res, 200, { ok: true, action: 'tray', tray: tray !== 'failed' && tray !== 'disabled', closedWindow: hadAppWindow });
@@ -1350,6 +1343,11 @@ async function handleApi(req, res, url) {
 
   if (p === '/admin/floods' && req.method === 'POST') {
     const body = await readBody(req);
+    // since=0 等于全量重建（1.6M 库约 4 分钟主线程冻结），必须显式 full=1 才允许。
+    const wantsFull = body.since !== undefined && body.since !== null && Number(body.since) === 0;
+    if (wantsFull && body.full !== 1) {
+      return json(res, 400, { ok: false, error: '全量重建需要显式传 full=1' });
+    }
     const since = Number(body.since) || Date.now() - 7 * 86400000;
     const r = store.rebuildFloods({
       rid: Number(body.rid) || 0,
@@ -1377,9 +1375,10 @@ async function handleApi(req, res, url) {
     const keyword = (q.get('q') || '').trim();
     if (!keyword) return json(res, 400, { ok: false, error: '缺少关键词' });
     if (keyword.length > 200) return json(res, 400, { ok: false, error: '关键词太长（最多 200 字）' });
-    const rawLimit = Number(q.get('limit'));
+    // 注意 Number(null) === 0：不带 limit 参数时不能当 0 处理，否则会被夹成 1 行。
+    const rawLimit = q.get('limit') == null ? NaN : Number(q.get('limit'));
     const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(Math.floor(rawLimit), 1000)) : 200;
-    const result = analysis.search(store, {
+    const result = await searchService.search({
       q: keyword,
       rid: q.get('rid') ? Number(q.get('rid')) : null,
       from: q.get('from') ? Number(q.get('from')) : null,
@@ -1387,9 +1386,19 @@ async function handleApi(req, res, url) {
       limit,
       synonym: q.get('synonym') !== '0',
       cooccur: q.get('cooccur') !== '0',
-      log: (m) => console.warn(`[检索] ${m}`),
     });
-    return json(res, 200, result);
+    if (!result.ok) {
+      const text =
+        result.code === 'timeout'
+          ? COPY.SEARCH.timeout
+          : result.code === 'queueTimeout'
+            ? COPY.SEARCH.queueTimeout
+            : result.code === 'busy'
+              ? COPY.SEARCH.busy
+              : COPY.SEARCH.unavailable;
+      return json(res, 503, { ok: false, error: text, code: result.code });
+    }
+    return json(res, 200, result.result);
   }
 
   // 导出检索结果（CSV，最多 5 万条）
@@ -1397,20 +1406,19 @@ async function handleApi(req, res, url) {
     const keyword = (q.get('q') || '').trim();
     if (!keyword) return json(res, 400, { ok: false, error: '缺少关键词' });
     if (keyword.length > 200) return json(res, 400, { ok: false, error: '关键词太长（最多 200 字）' });
-    const exact = normalize(keyword);
-    const useSyn = q.get('synonym') !== '0';
-    const syn = useSyn ? lexicon.synonymsOf(keyword) : [];
-    const terms = [exact, ...syn.map((w) => normalize(w)).filter((n) => n && n !== exact)];
-    const rows = store.searchMessages(terms, {
+    const exportTarget = await searchService.exportCsv({
+      kind: 'search',
+      q: keyword,
       rid: q.get('rid') ? Number(q.get('rid')) : null,
       from: q.get('from') ? Number(q.get('from')) : null,
       to: q.get('to') ? Number(q.get('to')) : null,
-      limit: 50000,
-      cap: 50000,
+      synonym: q.get('synonym') !== '0',
     });
-    for (const r of rows) r.hitType = normalize(r.txt).includes(exact) ? '精确' : '同义';
-    console.log(`[导出] 检索「${keyword}」→ ${rows.length} 条`);
-    return sendCsv(res, `danmu-search-${stamp()}.csv`, rows);
+    if (!exportTarget.ok) {
+      return json(res, 503, { ok: false, error: COPY.SEARCH.unavailable, code: exportTarget.code });
+    }
+    console.log(`[导出] 检索「${keyword}」→ ${exportTarget.result.count} 条`);
+    return sendCsvText(res, `danmu-search-${stamp()}.csv`, exportTarget.result.csv);
   }
 
   // 导出某个用户的全部弹幕（CSV）
@@ -1418,10 +1426,17 @@ async function handleApi(req, res, url) {
   if (exportUser && req.method === 'GET') {
     const uid = decodeURIComponent(exportUser[1]).trim();
     if (!uid || uid.length > 128) return json(res, 400, { ok: false, error: 'UID 不合法' });
-    const rows = store.userMessages(uid, { limit: 200000, cap: 200000 });
-    if (!rows.length) return json(res, 404, { ok: false, error: '本地没有该用户的弹幕' });
-    console.log(`[导出] 用户 ${uid} → ${rows.length} 条`);
-    return sendCsv(res, `danmu-user-${String(uid).replace(/[^\w-]/g, '_')}-${stamp()}.csv`, rows);
+    const exported = await searchService.exportCsv({ kind: 'user', uid });
+    if (!exported.ok) {
+      return json(res, 503, { ok: false, error: COPY.SEARCH.unavailable, code: exported.code });
+    }
+    if (!exported.result.count) return json(res, 404, { ok: false, error: '本地没有该用户的弹幕' });
+    console.log(`[导出] 用户 ${uid} → ${exported.result.count} 条`);
+    return sendCsvText(
+      res,
+      `danmu-user-${String(uid).replace(/[^\w-]/g, '_')}-${stamp()}.csv`,
+      exported.result.csv
+    );
   }
 
   // 用户
@@ -1687,11 +1702,12 @@ async function handleApi(req, res, url) {
         },
       });
       if (out.removed > 0 || out.dupesRemoved > 0 || out.highlightsRemoved > 0) {
-        analysis.clearCaches();
+        clearSearchCaches();
         store.metaSet('last_manual_prune_at', String(Date.now()));
       }
       store.invalidateStats();
-      broadcast('stats', store.stats());
+      statsService.refresh();
+      broadcast('stats', statsService.get());
       const ms = Date.now() - startedAt;
       console.log(
         `[清理] ${r.fromDay}..${r.toDay}${r.rid ? ' rid=' + r.rid : ''} 删除 ${out.removed} 条` +
@@ -1731,7 +1747,7 @@ async function handleApi(req, res, url) {
       store.metaSet('retentionDays', String(days));
       RETENTION_DAYS = days;
       const removed = days > 0 ? await store.prune(days) : 0;
-      if (removed > 0) analysis.clearCaches();
+      if (removed > 0) clearSearchCaches();
       if (days === 0) console.log('[维护] 已改为永久保留，不再自动清理');
       return json(res, 200, { ok: true, removed, retentionDays: days });
     } finally {
@@ -1856,20 +1872,28 @@ async function handleApi(req, res, url) {
         deferFloods: true,
       });
       store.invalidateStats();
+      statsService.refresh();
       store.invalidateUserIndex();
-      analysis.clearCaches();
+      clearSearchCaches();
       broadcast('rooms', roomListFull());
-      broadcast('stats', store.stats());
+      broadcast('stats', statsService.get());
       json(res, 200, { ok: true, ...out });
       if (out.floodPending) {
         releaseLock = false;
         setTimeout(() => {
           try {
             broadcast('libprogress', { phase: 'recompute', step: 'floods' });
-            const f = store.rebuildFloods({ since: out.from || 0 });
+            // 库包没带时间范围时 from=0；全量重建 1.6M 库要 4 分钟主线程冻结，
+            // 这里直接跳过，等下一轮增量（60 秒定时器）自己补。
+            if (!out.from) {
+              console.warn('[库包] 包内没有时间范围（from=0），跳过全量弹幕潮重建，留待下次增量');
+              broadcast('libprogress', { phase: 'done', inserted: out.inserted, dupes: out.dupes, floods: 0 });
+            } else {
+            const f = store.rebuildFloods({ since: out.from });
             store.invalidateStats();
-            analysis.clearCaches();
-            broadcast('stats', store.stats());
+      statsService.refresh();
+            clearSearchCaches();
+            broadcast('stats', statsService.get());
             broadcast('libprogress', {
               phase: 'done',
               inserted: out.inserted,
@@ -1879,6 +1903,7 @@ async function handleApi(req, res, url) {
               floods: f.events,
               floodPending: false,
             });
+            }
           } catch (err) {
             console.warn(`[库包] 后台重算弹幕潮失败：${err.message}`);
             broadcast('libprogress', { phase: 'error', message: err.message });
@@ -1921,14 +1946,14 @@ async function handleApi(req, res, url) {
       force: !!body.force,
       onProgress: (x) => broadcast('vodprogress', x),
     });
-    if (result.ok) broadcast('stats', store.stats());
+    if (result.ok) broadcast('stats', statsService.get());
     return json(res, result.ok ? 200 : 400, result);
   }
 
   const vodMatch = p.match(/^\/vod\/([A-Za-z0-9]+)$/);
   if (vodMatch && req.method === 'DELETE') {
     const removed = store.deleteVod(vodMatch[1]);
-    broadcast('stats', store.stats());
+    broadcast('stats', statsService.get());
     return json(res, 200, { ok: true, removed });
   }
 
@@ -1959,7 +1984,7 @@ const server = http.createServer(async (req, res) => {
     sseWrite(res, ': connected\n\n');
     uiAttached = true;
     graceSince = 0;
-    sseSend(res, 'hello', { rooms: roomListFull(), stats: store.stats() });
+    sseSend(res, 'hello', { rooms: roomListFull(), stats: statsService.get() });
     const ping = setInterval(() => {
       sseWrite(res, ': ping\n\n');
     }, 25000);
@@ -2075,6 +2100,7 @@ let trayChild = null;
 // 托盘只该有一个。启动脚本要几百毫秒才写完 pid 文件，这期间别的调用点再进来
 // 就会看到「还没起」，于是又拉一个——屏幕上就出现两个图标。这里自己记一笔。
 let trayStartedAt = 0;
+let trayStarting = false; // kill+spawn 的异步窗口，防止并发 ensureTray 双开
 
 function trayPidFile() {
   return path.join(ROOT, 'data', 'tray.pid');
@@ -2091,24 +2117,35 @@ function trayAlive() {
   }
 }
 
+// 只能异步：execFileSync 会阻塞主线程等 PowerShell 退出（实测 8 秒，正是「双击没反应」的来源）。
 function killTrayProcesses() {
-  if (process.platform !== 'win32') return;
-  try {
-    const { execFileSync } = require('node:child_process');
-    execFileSync(
+  if (process.platform !== 'win32') return Promise.resolve(0);
+  return new Promise((resolve) => {
+    const { execFile } = require('node:child_process');
+    execFile(
       'powershell.exe',
       [
         '-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-Command',
         "Get-CimInstance Win32_Process -Filter \"Name='powershell.exe'\" | Where-Object { $_.CommandLine -like '*tray.ps1*' -and $_.ProcessId -ne $PID } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }",
       ],
-      { timeout: 8000, windowsHide: true, stdio: 'ignore' }
+      { timeout: 8000, windowsHide: true },
+      () => resolve(1)
     );
-  } catch {}
+  });
 }
 
-function ensureTray() {
+async function ensureTray() {
   // 返回 'already-alive' | 'starting' | 'spawned' | 'failed' | 'disabled'。
   // 调用方只有拿到 'spawned' 才能说「已重新拉起」，否则会把「本来还活着」误报成重启。
+  phase(PH.TRAY_BEGIN);
+  try {
+    return await ensureTrayInner();
+  } finally {
+    phase(PH.TRAY_END);
+  }
+}
+
+async function ensureTrayInner() {
   if (NO_TRAY) {
     if (!noTrayLogged) {
       noTrayLogged = true;
@@ -2118,19 +2155,31 @@ function ensureTray() {
   }
   if (trayAlive()) return 'already-alive';
   // 刚拉过、pid 文件还没落盘的这段时间，直接当作已启动，避免重复拉
+  if (trayStarting) return 'starting';
   if (trayChild && !trayChild.killed) return 'starting';
   if (trayStartedAt && Date.now() - trayStartedAt < 10000) return 'starting';
   // 走到这儿说明 pid 文件不可信（上次的服务被杀、托盘还在）。
   // 先把残留的托盘进程清干净再拉一个新的，否则会并排出现两个图标。
-  killTrayProcesses();
+  // kill 是异步的：先把 trayStarting 同步置位，避免第二个调用在 kill 窗口里又走一遍。
+  trayStarting = true;
+  try {
+    await killTrayProcesses();
+    if (trayAlive()) return 'already-alive';
+    return spawnTrayProcess() ? 'spawned' : 'failed';
+  } finally {
+    trayStarting = false;
+  }
+}
+
+function spawnTrayProcess() {
   if (process.platform !== 'win32') {
     console.log('[托盘] 目前只在 Windows 上支持缩到托盘');
-    return 'failed';
+    return false;
   }
   const ps = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
   if (!fs.existsSync(ps)) {
     console.log('[托盘] 找不到 powershell.exe，无法缩到托盘');
-    return 'failed';
+    return false;
   }
   try {
     const { spawn } = require('node:child_process');
@@ -2165,10 +2214,10 @@ function ensureTray() {
     trayStartedAt = Date.now();
     console.log(`[托盘] 已拉起新托盘进程 pid=${p.pid}`);
     console.log('[托盘] 托盘图标已就绪（双击回到界面，右键可退出）');
-    return 'spawned';
+    return true;
   } catch (err) {
     console.log(`[托盘] 启动失败：${err.message}`);
-    return 'failed';
+    return false;
   }
 }
 
@@ -2296,13 +2345,20 @@ function focusAnyWindow() {
 function pidIsAppWindow(pid) {
   // 只看「进程活没活」会把浏览器标签页当成独立窗口：标签页标题里也有「弹幕雷达」，
   // 于是每次点按钮都只是把标签页提到前台，看起来像「打不开独立窗口」。
-  try {
-    const { execFileSync } = require("node:child_process");
-    const out = execFileSync("powershell.exe", ["-NoProfile","-NonInteractive","-Command",
-      `(Get-CimInstance Win32_Process -Filter "ProcessId=${pid}").CommandLine`],
-      { timeout: 2000, windowsHide: true }).toString();
-    return out.includes("--app=");
-  } catch { return false; }
+  // 用异步 execFile：同步版会卡住主线程最多 2 秒。
+  phase(PH.FOCUS_BEGIN);
+  return new Promise((resolve) => {
+    const { execFile } = require('node:child_process');
+    execFile(
+      'powershell.exe',
+      ['-NoProfile', '-NonInteractive', '-Command', `(Get-CimInstance Win32_Process -Filter "ProcessId=${pid}").CommandLine`],
+      { timeout: 2000, windowsHide: true },
+      (err, stdout) => {
+        phase(PH.FOCUS_END);
+        resolve(!err && String(stdout || '').includes('--app='));
+      }
+    );
+  });
 }
 
 /** 只检查记录里的窗口是否真的还在（不聚焦）；进程活着不等于窗口还在 */
@@ -2321,18 +2377,25 @@ function probeAppWindow(pid) {
   });
 }
 
-function focusAppWindow(pid) {
-  if (!pidAlive(pid)) return Promise.resolve(false);
-  if (!pidIsAppWindow(pid)) return Promise.resolve(false);
+async function focusAppWindow(pid) {
+  if (!pidAlive(pid)) return false;
+  if (!(await pidIsAppWindow(pid))) return false;
+  phase(PH.FOCUS_BEGIN);
   const { execFile } = require('node:child_process');
   const script = path.join(ROOT, 'tools', 'focus.ps1');
   return new Promise((resolve) => {
-    if (!fs.existsSync(script)) return resolve(false);
+    if (!fs.existsSync(script)) {
+      phase(PH.FOCUS_END);
+      return resolve(false);
+    }
     execFile(
       'powershell.exe',
       ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', script, '-TargetPid', String(pid), '-Title', '弹幕雷达'],
       { timeout: 3000 },
-      (err, stdout) => resolve(!err && String(stdout).includes('FOCUSED'))
+      (err, stdout) => {
+        phase(PH.FOCUS_END);
+        resolve(!err && String(stdout).includes('FOCUSED'));
+      }
     );
   });
 }
@@ -2475,7 +2538,7 @@ function launchAppWindow(exe, url, profile) {
     const ui = getUISettings();
     if (ui.closeAction === 'tray') {
       console.log('\n[界面] 窗口已关闭，按设置缩到系统托盘。');
-      ensureTray();
+      void ensureTray();
       return;
     }
     if (!ui.stopOnWindowClose) return;
@@ -2527,7 +2590,7 @@ async function openAppWindow() {
       if (exists) {
         if (await focusAppWindow(alive)) {
           console.log('[界面] 窗口已经开着，已提到前台');
-          ensureTray();
+          await ensureTray();
           return true;
         }
         console.log('[界面] 有窗口但提不到前台（权限级别不同），关掉重开');
@@ -2544,7 +2607,7 @@ async function openAppWindow() {
     }
     try {
       const oldPid = activeAppPid();
-      if (oldPid && !pidIsAppWindow(oldPid)) {
+      if (oldPid && !(await pidIsAppWindow(oldPid))) {
         console.log("[界面] 记录的进程不是独立窗口，跳过关闭它");
       } else {
         await closeOldAppWindow();
@@ -2563,7 +2626,7 @@ async function openAppWindow() {
         const before = clients.size;
         const p = launchAppWindow(exe, url, profile);
         if (!p) continue;
-        ensureTray();
+        await ensureTray();
         // 白页不会连 SSE：给它 6 秒，连不上就认作白屏，关掉换下一个
         if (await waitForClient(before, 2500)) return true;
         console.log(`[界面] ${name} 的独立窗口没连上界面（白屏），关掉再试下一个浏览器。`);
@@ -2645,7 +2708,7 @@ function openBrowser(opts = {}) {
     const okExplorer = await run('explorer.exe', [`${url}/`]);
     if (!okExplorer) await run('rundll32', ['url.dll,FileProtocolHandler', `${url}/`]);
     if (await waitForClient(before, 4000)) {
-      ensureTray();
+      await ensureTray();
       return true;
     }
     console.log('[界面] 没能打开可用的浏览器窗口，界面里会提示手动打开地址。');
@@ -2655,17 +2718,39 @@ function openBrowser(opts = {}) {
 
 server.listen(PORT, HOST, async () => {
   timing.mark('listen');
+
+  // 检索流水线搬到 worker；这里不 await：端口先能用，worker 就绪前的检索请求由
+  // search-service 排队，超时/不可用返回 503，不阻塞启动。
+  searchService.init({
+    dbPath: store.path,
+    log: (m) => console.warn(m),
+    checkpoint: () => {
+      try {
+        return store.db.prepare('PRAGMA wal_checkpoint(PASSIVE)').get();
+      } catch {
+        return null;
+      }
+    },
+  });
+  timing.mark('search-service-init');
+  statsService.init({ store, log: (m) => console.warn(m) });
+  timing.mark('stats-service-init');
   console.log('');
   console.log('  弹幕雷达 · 斗鱼弹幕统计工具');
   console.log(`  ▶ http://${HOST}:${PORT}`);
   console.log(`  ▶ 数据文件 ${store.path}`);
-  try {
-    // 启动时把库的实际情况写进日志：以后「库怎么空了/房间怎么还在」一看日志就有答案
-    const s = store.stats();
-    console.log(`  ▶ 库内 ${s.total} 条 / ${s.users} 用户 / ${store.listRooms().length} 个房间`);
-  } catch (err) {
-    console.log(`  ▶ 库状态读取失败：${err.message}`);
-  }
+  // 启动统计不能放在 listen 回调里同步跑：冷页时这是一次 15–25 秒的全量扫，
+  // 会把「端口已经起来」变成「页面打不开」。延后执行，先让服务可用。
+  setTimeout(() => {
+    try {
+      // 把库的实际情况写进日志：以后「库怎么空了/房间怎么还在」一看日志就有答案
+      const s = statsService.get();
+      if (s.pending) console.log(`  ▶ 库状态统计中…（${store.listRooms().length} 个房间）`);
+      else console.log(`  ▶ 库内 ${s.total} 条 / ${s.users} 用户 / ${store.listRooms().length} 个房间`);
+    } catch (err) {
+      console.log(`  ▶ 库状态读取失败：${err.message}`);
+    }
+  }, 3000);
   console.log('');
 
   if (process.env.DANMU_OPEN === '1') openBrowser();
@@ -2699,7 +2784,7 @@ server.listen(PORT, HOST, async () => {
   timing.mark('self-heal-schedule');
   setTimeout(() => {
     try {
-      const total = store.stats().total;
+      const total = statsService.get().total;
       const events = store.db.prepare('SELECT COUNT(*) AS c FROM flood_events').get().c;
       if (total > 1000 && events === 0) {
         console.warn(
@@ -2730,9 +2815,11 @@ function uiMonitor() {
   // 而这时候界面往往正开着（下面会因为 clients>0 提前 return），没人补。
   if (s.closeAction === 'tray' && !trayAlive() && Date.now() - lastTrayTry > 30000) {
     lastTrayTry = Date.now();
-    const tray = ensureTray();
-    if (tray === 'spawned') console.log('[托盘] 图标不见了，已重新拉起');
-    else if (tray === 'failed') console.log('[托盘] 图标不见了，重新拉起失败');
+    ensureTray().then((tray) => {
+      if (tray === 'spawned') console.log('[托盘] 图标不见了，已重新拉起');
+      else if (tray === 'starting') console.log('[托盘] 图标不见了，正在重新拉起');
+      else if (tray === 'failed') console.log('[托盘] 图标不见了，重新拉起失败');
+    });
   }
 
   if (clients.size > 0) {
@@ -2746,12 +2833,13 @@ function uiMonitor() {
     if (trayAlive()) return;
     if (Date.now() - lastTrayTry < 30000) return;
     lastTrayTry = Date.now();
-    const tray = ensureTray();
-    console.log(
-      tray !== 'failed'
-        ? '[界面] 界面已断开，已缩到系统托盘，采集继续（双击托盘图标回到界面）'
-        : '[界面] 界面已断开，托盘没能启动（采集仍在继续）'
-    );
+    ensureTray().then((tray) => {
+      console.log(
+        tray !== 'failed'
+          ? '[界面] 界面已断开，已缩到系统托盘，采集继续（双击托盘图标回到界面）'
+          : '[界面] 界面已断开，托盘没能启动（采集仍在继续）'
+      );
+    });
     return;
   }
 
@@ -2784,6 +2872,8 @@ function shutdown(sig) {
   }
   setTimeout(() => {
     try {
+      statsService.persist(true);
+      statsService.stop();
       store.close();
     } catch {
       /* ignore */

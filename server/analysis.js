@@ -9,6 +9,8 @@ const T = COPY.EVIDENCE;
 const fill = COPY.fill;
 
 const WINDOW_MS = 90 * 1000;
+/** 共现词真实命中超过这个值就剔除：抽奖/口播短语在全库几万条，并进召回会直接撑爆 cap。 */
+const COOC_MAX_HITS = Number(process.env.DANMU_COOC_MAX_HITS || 5000);
 /** 句首/句尾可剥掉的代词与语气词：「我好困啊」→「好困」 */
 const TRIM = new Set('我你您他她它们这那的了啊呀吧呢嘛哈哦嗯啦吗么'.split(''));
 /** 出现在词中间就说明这是跨句拼接的伪词 */
@@ -232,7 +234,7 @@ function search(store, opts = {}) {
   const syn = synWords.map((w) => ({ word: w, norm: normalize(w) })).filter((s) => s.norm && s.norm !== exact);
 
   const terms = [exact, ...syn.map((s) => s.norm)];
-  const rows = store.searchMessages(terms, { rid, from, to, limit: Math.min(limit * 2, 1200) });
+  const rows = store.searchMessages(terms, { rid, from, to, limit: Math.min(Math.max(limit * 2, 400), 1200) });
 
   const seen = new Set();
   const out = [];
@@ -245,21 +247,22 @@ function search(store, opts = {}) {
 
   let cooccur = [];
   let cooccurNote = null;
+  // 挖掘失败时结果只剩精确/同义命中；这种降级结果不能进缓存（否则 10 分钟内一直是残缺的）。
+  let degraded = false;
   if (useCooccur && out.length >= 5) {
     try {
       const mined = mineCooccurrence(store, out, terms, opts.log);
       cooccur = mined.terms;
       if (!cooccur.length && mined.skipped) {
         cooccurNote =
-          mined.skipped === 'corpus_too_short'
-            ? '本地语料还太短，时间窗几乎覆盖全库，共现统计还不成立；继续采集几小时后再试'
-            : '命中太少，暂无法挖掘强相关词';
+          mined.skipped === 'corpus_too_short' ? COPY.SEARCH.cooccurShort : COPY.SEARCH.cooccurFew;
       }
     } catch (err) {
+      degraded = true;
       opts.log && opts.log(`共现分析失败：${err.message}`);
     }
   } else if (useCooccur) {
-    cooccurNote = '命中不足 5 条，暂不做强相关扩展';
+    cooccurNote = COPY.SEARCH.cooccurTooFewHits;
   }
 
   if (cooccur.length) {
@@ -284,34 +287,83 @@ function search(store, opts = {}) {
   // 计数走 SQL，不是数这一页的行。三路召回本身就重叠（精确命中的句子常常也含同义词），
   // 用 exclude 做互斥，保证「共 N 条」是真实条数——否则 limit=5 时总数会被页面大小骗成 18。
   const synTerms = syn.map((s) => s.norm).filter(Boolean);
-  const coocTerms = cooccur.map((c) => c.term);
-  const counts = store.countSearchTerms({
-    exact,
-    synonyms: synTerms,
-    cooccur: coocTerms,
-    rid,
-    from,
-    to,
-  });
-  const total = counts.exact + counts.synonym + counts.cooccur;
+  let coocTerms = cooccur.map((c) => c.term);
+  let allTerms = [exact, ...synTerms, ...coocTerms];
 
-  // 列表按句聚合：弹幕潮里 24 个人刷同一句，逐条铺开等于没排序。
-  // 条数是 SQL 真值（不是这一页），展开时才看具体是谁。
-  const allTerms = [exact, ...synTerms, ...coocTerms];
-  const groups = store
-    .groupByTerms(allTerms, { rid, from, to, limit: Math.min(limit, 200) })
-    .map((g) => {
-      const ntxt = keyOf(g.txt);
-      const direct = ntxt.includes(exact) || syn.some((s) => s.norm && ntxt.includes(s.norm));
-      if (direct) {
-        const reason = reasonOf(ntxt, exact, syn);
-        return { ...g, reason: reason.label, reasonType: reason.type };
+  // 一次全表扫把命中物化到临时表，计数和分组都从它读，不再各扫一遍。
+  // 表必须建在强相关词挖出来之后：cooccur 那一路的计数和分组也要算进去。
+  // 命中超过上限就回退原 SQL —— 数据不能被截断，否则计数/分组会静默变少。
+  let hits = false;
+  const dropped = [];
+  try {
+    let built = store.buildHits(allTerms, { rid, from, to });
+    if (built.truncated) {
+      opts.log && opts.log(`[检索] 命中超过上限，尝试剔除高频共现词：${raw}`);
+      // 两轮：第一轮剔掉所有 > COOC_MAX_HITS 的，第二轮再剔剩下最大的一个。
+      for (let pass = 0; pass < 2 && !hits && coocTerms.length; pass++) {
+        const detail = store.countTerms(coocTerms, { rid, from, to });
+        const sorted = detail.slice().sort((a, b) => b.n - a.n);
+        const drop = pass === 0 ? sorted.filter((d) => d.n > COOC_MAX_HITS) : sorted.slice(0, 1);
+        if (!drop.length) break;
+        const dropSet = new Set(drop.map((d) => d.term));
+        for (const d of drop) dropped.push(d);
+        coocTerms = coocTerms.filter((term) => !dropSet.has(term));
+        const kept = new Set(coocTerms);
+        cooccur = cooccur.filter((c) => kept.has(c.term));
+        allTerms = [exact, ...synTerms, ...coocTerms];
+        built = store.buildHits(allTerms, { rid, from, to });
+        if (!built.truncated) hits = true;
       }
-      const hit = coocTerms.find((t) => ntxt.includes(t));
-      return hit
-        ? { ...g, reason: `强相关：${hit}`, reasonType: 'cooccur' }
-        : { ...g, reason: '精确命中', reasonType: 'exact' };
+    } else {
+      hits = true;
+    }
+    if (!hits) {
+      opts.log && opts.log(`[检索] 剔除后仍超过上限，回退精确路径：${raw}`);
+    } else if (dropped.length) {
+      opts.log &&
+        opts.log(
+          `[检索] 剔除高频强相关词 ${dropped.length} 个：${dropped.map((d) => `${d.term}(${d.n})`).join(', ')}`
+        );
+      if (!cooccurNote) cooccurNote = fill(COPY.SEARCH.cooccurDropped, { n: dropped.length });
+    }
+  } catch (err) {
+    opts.log && opts.log(`[检索] 命中物化失败，回退精确路径：${err.message}`);
+  }
+
+  let counts;
+  let groups;
+  try {
+    counts = store.countSearchTerms({
+      exact,
+      synonyms: synTerms,
+      cooccur: coocTerms,
+      rid,
+      from,
+      to,
+      hits,
     });
+
+    // 列表按句聚合：弹幕潮里 24 个人刷同一句，逐条铺开等于没排序。
+    // 条数是 SQL 真值（不是这一页），展开时才看具体是谁。
+    groups = store
+      .groupByTerms(allTerms, { rid, from, to, limit: Math.min(limit, 200), hits })
+      .map((g) => {
+        const ntxt = keyOf(g.txt);
+        const direct = ntxt.includes(exact) || syn.some((s) => s.norm && ntxt.includes(s.norm));
+        if (direct) {
+          const reason = reasonOf(ntxt, exact, syn);
+          return { ...g, reason: reason.label, reasonType: reason.type };
+        }
+        const hit = coocTerms.find((t) => ntxt.includes(t));
+        return hit
+          ? { ...g, reason: `强相关：${hit}`, reasonType: 'cooccur' }
+          : { ...g, reason: '精确命中', reasonType: 'exact' };
+      });
+  } finally {
+    // 临时表必须清：同一连接上残留会让下一次检索读到上一次的命中。
+    store.dropHits();
+  }
+  const total = counts.exact + counts.synonym + counts.cooccur;
 
   const result = {
     ok: true,
@@ -319,6 +371,7 @@ function search(store, opts = {}) {
     terms: [raw, ...syn.map((s) => s.word)],
     cooccurTerms: cooccur.map((c) => ({ term: c.term, lift: Number(c.lift.toFixed(2)), count: c.count })),
     cooccurNote,
+    ...(degraded ? { degraded: true } : {}),
     counts,
     total,
     groups,
@@ -341,10 +394,12 @@ function search(store, opts = {}) {
       reasonType: r.reasonType,
     })),
   };
-  if (SEARCH_CACHE.size >= SEARCH_CACHE_MAX) {
-    SEARCH_CACHE.delete(SEARCH_CACHE.keys().next().value);
+  if (!degraded) {
+    if (SEARCH_CACHE.size >= SEARCH_CACHE_MAX) {
+      SEARCH_CACHE.delete(SEARCH_CACHE.keys().next().value);
+    }
+    SEARCH_CACHE.set(cacheKey, { at: Date.now(), value: result });
   }
-  SEARCH_CACHE.set(cacheKey, { at: Date.now(), value: result });
   return result;
 }
 

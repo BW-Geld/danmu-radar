@@ -1,0 +1,455 @@
+'use strict';
+
+/**
+ * 检索服务：主线程只做转发，检索流水线跑在 worker 里。
+ *
+ * 设计取舍：
+ * - 只搬 SQL 不够：强相关挖掘是纯 JS，实测 +2.7–3.5 秒，仍在主线程上；所以整条流水线搬走。
+ * - 不做主线程回退：回退等于把几秒阻塞原样搬回来，而且主线程上的同步查询无法中断。
+ *   不可用时直接返回 503，让前端提示重试。
+ * - 超时只判「已派发」的请求：排队中的请求还没执行，重建后重派即可，不能一起判死。
+ * - 超时从派发开始计时；排队另有自己的等待上限，避免队尾请求「还没跑就超时」。
+ * - 只读连接、短事务：worker 不持有跨请求事务，避免挡住 WAL checkpoint。
+ *
+ * 关于「超时」的准确含义（不要写成硬超时）：
+ * `worker.terminate()` 停不掉正在执行的同步原生 SQLite 调用——线程要等原生调用返回才能退出。
+ * 所以超时只是「主线程不再等」：把该 worker 转入 dying 集合，立刻起一个新的继续服务；
+ * 旧线程会在查询自然结束后退出，退出时记录存活时长。dying 达到上限后不再新建，
+ * 直接返回忙，避免连续超时叠出多个僵尸读事务挡住 checkpoint。
+ */
+
+const path = require('node:path');
+const fs = require('node:fs');
+const { Worker } = require('node:worker_threads');
+const analysis = require('./analysis');
+
+const WORKER_FILE = path.join(__dirname, 'search-worker.js');
+
+function envNum(name, fallback) {
+  const n = Number(process.env[name]);
+  return Number.isFinite(n) && n > 0 ? n : fallback;
+}
+
+const DEFAULTS = {
+  timeoutMs: envNum('DANMU_SEARCH_TIMEOUT_MS', 15000),
+  // 冷启动首查预算：第一次成功检索之前放宽，避免机器 I/O 争用把首查直接打成 503。
+  firstTimeoutMs: envNum('DANMU_SEARCH_FIRST_TIMEOUT_MS', 60000),
+  exportTimeoutMs: envNum('DANMU_EXPORT_TIMEOUT_MS', 120000),
+  queueLimit: envNum('DANMU_SEARCH_QUEUE', 3),
+  queueWaitMs: envNum('DANMU_SEARCH_QUEUE_WAIT_MS', 10000),
+  maxDying: 2,
+  retryFirstMs: 1000,
+  retryMaxMs: 30000,
+  slowAfterFails: 5,
+  retrySlowMs: 60000,
+};
+
+let cfg = { ...DEFAULTS };
+let log = (m) => console.warn(m);
+let state = 'idle'; // idle | starting | ready | unavailable | stopped
+let worker = null;
+let seq = 0;
+let inflight = null;
+let queue = [];
+let retryTimer = null;
+let retryDelay = DEFAULTS.retryFirstMs;
+let retryFails = 0;
+let readyWaiters = [];
+let lastReadyAt = 0;
+let firstSearchDone = false;
+/** 超时/失败后没有真正停下的旧 worker：worker -> { at } */
+const dying = new Map();
+
+function getState() {
+  return {
+    state,
+    ready: state === 'ready',
+    inflight: inflight
+      ? { id: inflight.id, kind: inflight.kind, q: (inflight.payload && inflight.payload.q) || '' }
+      : null,
+    queued: queue.length,
+    dying: dying.size,
+    firstSearchDone,
+    retryFails,
+    lastReadyAt,
+  };
+}
+
+function err(code, message) {
+  return { ok: false, code, error: message };
+}
+
+function whenReady() {
+  if (state === 'ready') return Promise.resolve(true);
+  if (state === 'stopped' || state === 'unavailable') return Promise.resolve(false);
+  return new Promise((resolve) => readyWaiters.push(resolve));
+}
+
+function setReady() {
+  state = 'ready';
+  lastReadyAt = Date.now();
+  retryFails = 0;
+  retryDelay = cfg.retryFirstMs;
+  const waiters = readyWaiters;
+  readyWaiters = [];
+  for (const w of waiters) w(true);
+  drain();
+}
+
+function clearQueueTimers(entry) {
+  if (entry && entry.waitTimer) {
+    clearTimeout(entry.waitTimer);
+    entry.waitTimer = null;
+  }
+}
+
+function dropFromQueue(entry) {
+  const i = queue.indexOf(entry);
+  if (i >= 0) queue.splice(i, 1);
+}
+
+function finish(entry, result) {
+  if (!entry) return;
+  if (entry.timeoutTimer) {
+    clearTimeout(entry.timeoutTimer);
+    entry.timeoutTimer = null;
+  }
+  clearQueueTimers(entry);
+  entry.resolve(result);
+}
+
+function rejectQueue(code, message) {
+  for (const entry of queue.splice(0)) finish(entry, err(code, message));
+}
+
+function walInfo() {
+  let wal = -1;
+  try {
+    wal = fs.statSync(`${cfg.dbPath}-wal`).size;
+  } catch {
+    /* 没有 -wal 就是 0；保留 -1 表示读不到 */
+  }
+  let ck = null;
+  try {
+    ck = typeof cfg.checkpoint === 'function' ? cfg.checkpoint() : null;
+  } catch (e) {
+    ck = { error: e.message };
+  }
+  return { wal, ck };
+}
+
+function onWorkerTimeout(entry) {
+  const duration = Date.now() - entry.dispatchedAt;
+  const { wal, ck } = walInfo();
+  const what = entry.kind === 'export' ? `导出 ${entry.payload.kind}` : `q=${entry.payload.q || ''}`;
+  if (inflight === entry) inflight = null;
+  finish(entry, err('timeout', '检索超时'));
+
+  const current = worker;
+  worker = null;
+  if (current) {
+    dying.set(current, { at: Date.now() });
+    current.terminate().catch(() => {});
+  }
+  state = 'starting';
+
+  log(
+    `[检索] 超时 ${entry.timeoutMs}ms（${what}，实际 ${duration}ms），worker 转入 dying；` +
+      `dying=${dying.size} wal=${wal}B checkpoint=${JSON.stringify(ck)}`
+  );
+
+  if (dying.size >= cfg.maxDying) {
+    // 僵尸已经到上限：不再新建，直接把排队请求判忙，等旧线程自然退出。
+    rejectQueue('busy', '检索忙，请稍后重试');
+    const waiters = readyWaiters;
+    readyWaiters = [];
+    for (const w of waiters) w(false);
+    return;
+  }
+  setTimeout(() => {
+    if (state !== 'stopped' && !worker) spawn();
+  }, 50);
+}
+
+function onWorkerFailure(reason) {
+  if (state === 'stopped') return;
+  const previous = state;
+  state = 'unavailable';
+  if (previous === 'ready' || previous === 'starting') {
+    log(`[检索] worker 不可用：${reason}`);
+  }
+  if (inflight) {
+    const entry = inflight;
+    inflight = null;
+    finish(entry, err('unavailable', '检索暂不可用'));
+  }
+  const current = worker;
+  worker = null;
+  if (current) {
+    dying.set(current, { at: Date.now() });
+    current.terminate().catch(() => {});
+  }
+  const waiters = readyWaiters;
+  readyWaiters = [];
+  for (const w of waiters) w(false);
+  scheduleRetry();
+}
+
+function trySpawn() {
+  if (state === 'stopped' || worker) return;
+  if (dying.size >= cfg.maxDying) return; // 等旧线程退出后再建
+  spawn();
+}
+
+function scheduleRetry() {
+  if (state === 'stopped' || retryTimer) return;
+  const delay = retryFails >= cfg.slowAfterFails ? cfg.retrySlowMs : retryDelay;
+  retryFails += 1;
+  retryDelay = Math.min(retryDelay * 2, cfg.retryMaxMs);
+  retryTimer = setTimeout(() => {
+    retryTimer = null;
+    if (state !== 'stopped') trySpawn();
+  }, delay);
+}
+
+function onMessage(msg) {
+  if (!msg || typeof msg !== 'object') return;
+
+  if (msg.type === 'ready') {
+    log(`[检索] worker 就绪 pid=${msg.pid}`);
+    setReady();
+    return;
+  }
+  if (msg.type === 'fatal') {
+    onWorkerFailure(`worker 启动失败：${msg.error}`);
+    return;
+  }
+  if (msg.type === 'invalidated') return;
+
+  if (msg.id != null) {
+    const entry = inflight;
+    if (!entry || entry.id !== msg.id) return; // 过期响应/已被超时清掉
+    inflight = null;
+    if (msg.ok) {
+      if (entry.kind === 'search' && !firstSearchDone) {
+        firstSearchDone = true;
+        const ms = Date.now() - entry.dispatchedAt;
+        if (ms > cfg.timeoutMs) log(`[检索] 冷启动首查 ${ms}ms`);
+      }
+      finish(entry, { ok: true, result: msg.result });
+    } else {
+      const text = String(msg.error || '');
+      const busy = /SQLITE_BUSY|database is locked|database table is locked|busy/i.test(text);
+      finish(entry, err(busy ? 'busy' : 'error', text || '检索失败'));
+    }
+    drain();
+  }
+}
+
+function handleWorkerExit(w, code) {
+  if (dying.has(w)) {
+    const info = dying.get(w);
+    dying.delete(w);
+    log(`[检索] 旧 worker 退出，僵尸存活 ${Date.now() - info.at}ms（dying=${dying.size}）`);
+    // 之前因为僵尸占满上限而没新建的，现在补上。
+    if (!worker && (state === 'starting' || state === 'unavailable')) trySpawn();
+    return;
+  }
+  if (w !== worker) return;
+  worker = null;
+  if (state === 'stopped') return;
+  onWorkerFailure(`worker 退出 code=${code}`);
+}
+
+function spawn() {
+  if (state === 'stopped' || worker) return;
+  state = 'starting';
+  let self;
+  try {
+    self = new Worker(WORKER_FILE, {
+      workerData: { dbPath: cfg.dbPath, test: cfg.test === true || process.env.DANMU_SEARCH_TEST === '1' },
+    });
+  } catch (e) {
+    onWorkerFailure(`worker 创建失败：${e.message}`);
+    return;
+  }
+  worker = self;
+  // 事件回调绑定到「这一个」worker：重建后旧实例的 exit/消息不能把新实例判死。
+  self.on('message', (m) => {
+    if (self !== worker) return;
+    onMessage(m);
+  });
+  self.on('error', (e) => {
+    if (dying.has(self)) return;
+    if (self !== worker) return;
+    onWorkerFailure(`worker 错误：${e.message}`);
+  });
+  self.on('exit', (code) => handleWorkerExit(self, code));
+}
+
+function dispatch(entry) {
+  clearQueueTimers(entry);
+  entry.dispatched = true;
+  entry.dispatchedAt = Date.now();
+  inflight = entry;
+  entry.timeoutTimer = setTimeout(() => onWorkerTimeout(entry), entry.timeoutMs);
+  const msg =
+    entry.kind === 'export'
+      ? { id: entry.id, type: 'export', params: entry.payload }
+      : { id: entry.id, type: 'search', payload: entry.payload };
+  try {
+    worker.postMessage(msg);
+  } catch (e) {
+    onWorkerFailure(`派发失败：${e.message}`);
+  }
+}
+
+function drain() {
+  while (state === 'ready' && !inflight && queue.length) {
+    const entry = queue.shift();
+    dispatch(entry);
+  }
+}
+
+/**
+ * 统一的排队/派发入口。
+ * - unavailable 时立即 503：排队等 10 秒再报「排队超时」会把「服务挂了」说成「忙」。
+ * - dying 到上限时立即 503 busy，不排队。
+ * - 超时预算：首次检索之前用 firstTimeoutMs（默认 60s），成功一次后回到 timeoutMs（15s）。
+ */
+function run(kind, payload, timeoutMs) {
+  return new Promise((resolve) => {
+    if (state === 'stopped') {
+      resolve(err('unavailable', '检索已停止'));
+      return;
+    }
+    if (state === 'unavailable') {
+      resolve(err('unavailable', '检索暂不可用'));
+      return;
+    }
+    if (dying.size >= cfg.maxDying) {
+      resolve(err('busy', '检索忙，请稍后重试'));
+      return;
+    }
+    const entry = {
+      id: ++seq,
+      kind,
+      payload: payload || {},
+      timeoutMs: timeoutMs || cfg.timeoutMs,
+      resolve,
+      waitTimer: null,
+      timeoutTimer: null,
+      dispatched: false,
+      dispatchedAt: 0,
+    };
+    if (state === 'ready' && !inflight) {
+      dispatch(entry);
+      return;
+    }
+    if (queue.length >= cfg.queueLimit) {
+      resolve(err('busy', '检索排队已满'));
+      return;
+    }
+    entry.waitTimer = setTimeout(() => {
+      dropFromQueue(entry);
+      resolve(err('queueTimeout', '检索排队超时'));
+    }, cfg.queueWaitMs);
+    entry.waitTimer.unref?.();
+    queue.push(entry);
+  });
+}
+
+function search(payload) {
+  const budget = firstSearchDone ? cfg.timeoutMs : cfg.firstTimeoutMs;
+  return run('search', payload, budget);
+}
+
+function exportCsv(params) {
+  return run('export', params, cfg.exportTimeoutMs);
+}
+
+function invalidate() {
+  // 主线程自己还有画像缓存；检索缓存现在整体在 worker 里。
+  analysis.clearCaches();
+  if (worker && state === 'ready') {
+    try {
+      worker.postMessage({ type: 'invalidate' });
+    } catch {
+      /* worker 刚好退出，退避路径会处理 */
+    }
+  }
+}
+
+/** 手动工具：库文件被替换后调用。日常导入/清理走 invalidate 即可（原地合并/删除）。 */
+function restart() {
+  if (state === 'stopped') return;
+  if (inflight) {
+    const entry = inflight;
+    inflight = null;
+    finish(entry, err('unavailable', '检索服务重启中'));
+  }
+  const current = worker;
+  worker = null;
+  if (current) {
+    dying.set(current, { at: Date.now() });
+    current.terminate().catch(() => {});
+  }
+  state = 'starting';
+  retryFails = 0;
+  retryDelay = cfg.retryFirstMs;
+  trySpawn();
+}
+
+function stop() {
+  state = 'stopped';
+  const waiters = readyWaiters;
+  readyWaiters = [];
+  for (const w of waiters) w(false);
+  if (retryTimer) {
+    clearTimeout(retryTimer);
+    retryTimer = null;
+  }
+  if (inflight) {
+    const entry = inflight;
+    inflight = null;
+    finish(entry, err('unavailable', '检索已停止'));
+  }
+  const current = worker;
+  worker = null;
+  if (current) current.terminate().catch(() => {});
+  for (const entry of queue.splice(0)) {
+    finish(entry, err('unavailable', '检索已停止'));
+  }
+}
+
+function init(options = {}) {
+  cfg = {
+    ...DEFAULTS,
+    ...(Number.isFinite(options.timeoutMs) && options.timeoutMs > 0 ? { timeoutMs: options.timeoutMs } : {}),
+    ...(Number.isFinite(options.firstTimeoutMs) && options.firstTimeoutMs > 0
+      ? { firstTimeoutMs: options.firstTimeoutMs }
+      : {}),
+    ...(Number.isFinite(options.queueLimit) && options.queueLimit > 0 ? { queueLimit: options.queueLimit } : {}),
+    ...(Number.isFinite(options.queueWaitMs) && options.queueWaitMs > 0 ? { queueWaitMs: options.queueWaitMs } : {}),
+    ...(Number.isFinite(options.exportTimeoutMs) && options.exportTimeoutMs > 0
+      ? { exportTimeoutMs: options.exportTimeoutMs }
+      : {}),
+    dbPath: options.dbPath,
+    checkpoint: options.checkpoint,
+    test: options.test === true,
+  };
+  if (typeof options.log === 'function') log = options.log;
+  if (!cfg.dbPath) throw new Error('search-service: 缺少 dbPath');
+  // init 也可以用来在 stop() 之后重启一个实例；stop 是终止态，这里要显式复位。
+  state = 'idle';
+  firstSearchDone = false;
+  if (retryTimer) {
+    clearTimeout(retryTimer);
+    retryTimer = null;
+  }
+  retryDelay = cfg.retryFirstMs;
+  retryFails = 0;
+  spawn();
+}
+
+module.exports = { init, search, exportCsv, invalidate, restart, stop, whenReady, getState, DEFAULTS };

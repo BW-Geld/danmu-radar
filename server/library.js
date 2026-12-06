@@ -12,6 +12,8 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const { DatabaseSync } = require('node:sqlite');
+const { phase } = require('./watchdog');
+const { PH } = require('./phases');
 
 const LIB_VERSION = '1';
 
@@ -144,6 +146,7 @@ async function exportLibrary(store, opts = {}) {
     const ids = pick.all(...args, last);
     if (!ids.length) break;
     const end = ids[ids.length - 1].id;
+    phase(PH.LIB_BATCH_BEGIN, ids.length);
     db.exec('BEGIN IMMEDIATE');
     try {
       insert.run(...args, last, end);
@@ -152,6 +155,7 @@ async function exportLibrary(store, opts = {}) {
       try { db.exec('ROLLBACK'); } catch { /* ignore */ }
       throw err;
     }
+    phase(PH.LIB_BATCH_END);
     last = end;
     await new Promise((r) => setImmediate(r));
   }
@@ -248,6 +252,7 @@ async function importLibrary(store, file, opts = {}) {
       const ids = batchIds.all(lastId, BATCH);
       if (!ids.length) break;
       const maxBatchId = ids[ids.length - 1].id;
+      phase(PH.LIB_BATCH_BEGIN, ids.length);
       db.exec('BEGIN IMMEDIATE');
       try {
         const r = merge.run(lastId, maxBatchId);
@@ -257,6 +262,7 @@ async function importLibrary(store, file, opts = {}) {
         db.exec('ROLLBACK');
         throw err;
       }
+      phase(PH.LIB_BATCH_END);
       lastId = maxBatchId;
       say({ phase: 'merge', inserted, done: lastId, total });
       await new Promise((resolve) => setImmediate(resolve));

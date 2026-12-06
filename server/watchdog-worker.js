@@ -1,16 +1,29 @@
 'use strict';
 
 const fs = require('node:fs');
+const { spawn } = require('node:child_process');
 const { parentPort, workerData } = require('node:worker_threads');
 
 const counter = new Int32Array(workerData.hb);
 const pathView = new Uint8Array(workerData.pathBuf);
+const i32 = new Int32Array(workerData.phaseBuf);
+const f64 = new Float64Array(workerData.phaseBuf);
 const file = workerData.file;
 const pid = workerData.pid;
+const dbPath = workerData.dbPath;
+const nodeExe = workerData.nodeExe;
+const NAMES = require('./phases').NAMES;
 
-let last = Atomics.load(counter, 0);
+const PHASE_SLOTS = 512;
+const PHASE_SLOT = 16;
+const PHASE_HEAD = 16;
+
+let lastBeat = Atomics.load(counter, 0);
 let lastChange = Date.now();
-let warned = false;
+let frozenSince = 0;
+let dumped = false;
+let probed = false;
+let stillAt = 0;
 
 function readPath() {
   try {
@@ -22,27 +35,117 @@ function readPath() {
   }
 }
 
-const timer = setInterval(() => {
-  const now = Date.now();
-  const v = Atomics.load(counter, 0);
-  if (v !== last) {
-    last = v;
-    lastChange = now;
-    warned = false;
-    return;
-  }
-  const gap = now - lastChange;
-  if (warned || gap < 10000) return;
-  warned = true;
+function dumpPhases(n = 8) {
   try {
-    fs.appendFileSync(
-      file,
-      `[${new Date().toISOString()}] freeze pid=${pid} gap=${gap}ms last=${readPath()}\n`
-    );
+    const w = Atomics.load(i32, 1) >>> 0;
+    const out = [];
+    for (let k = Math.max(0, 8 - Math.min(n, w)); k < 8; k++) {
+      const idx = (w - 8 + k) >>> 0;
+      const off = PHASE_HEAD + (idx % PHASE_SLOTS) * PHASE_SLOT;
+      const code = Atomics.load(i32, off >> 2) >>> 0;
+      const arg = Atomics.load(i32, (off >> 2) + 1) | 0;
+      const ts = f64[(off + 8) >> 3];
+      if (!code) continue;
+      const age = ts ? `${Math.max(0, Date.now() - ts)}ms-ago` : '?';
+      out.push(`${NAMES[code] || code}${arg ? `(${arg})` : ''}@${age}`);
+    }
+    return out.join(' -> ');
+  } catch {
+    return '';
+  }
+}
+
+function write(line) {
+  try {
+    fs.appendFileSync(file, `[${new Date().toISOString()}] ${line}\n`);
   } catch {
     /* ignore */
   }
-}, 1000);
+}
+
+/** 冻结时用独立进程只读探一下同一个库，切分「文件/锁」与「进程内部」。 */
+function probe() {
+  if (!dbPath || !nodeExe) return;
+  const code = `
+    const { DatabaseSync } = require('node:sqlite');
+    const d = new DatabaseSync(process.argv[1], { readOnly: true });
+    const t = Date.now();
+    d.prepare('SELECT txt FROM messages LIMIT 1').get();
+    console.log('probe', Date.now() - t);
+    d.close();
+  `;
+  const t0 = Date.now();
+  let done = false;
+  let child;
+  try {
+    child = spawn(nodeExe, ['-e', code, dbPath], {
+      windowsHide: true,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+  } catch (err) {
+    write(`probe spawn-error ${err.message}`);
+    return;
+  }
+  let out = '';
+  child.stdout.on('data', (d) => (out += d));
+  child.stderr.on('data', () => {});
+  const timer = setTimeout(() => {
+    if (done) return;
+    done = true;
+    try {
+      child.kill();
+    } catch {
+      /* ignore */
+    }
+    write(`probe timeout pid=${pid} waited=${Date.now() - t0}ms db=${dbPath}`);
+  }, 3000);
+  child.on('exit', (codeNum) => {
+    if (done) return;
+    done = true;
+    clearTimeout(timer);
+    const ms = Date.now() - t0;
+    write(`probe ok ${ms}ms exit=${codeNum} out=${out.trim().slice(0, 60)}`);
+  });
+  child.on('error', (err) => {
+    if (done) return;
+    done = true;
+    clearTimeout(timer);
+    write(`probe error ${err.message}`);
+  });
+}
+
+const timer = setInterval(() => {
+  const now = Date.now();
+  const beat = Atomics.load(counter, 0);
+  if (beat !== lastBeat) {
+    lastBeat = beat;
+    if (frozenSince) {
+      write(`freeze-end pid=${pid} total=${now - frozenSince}ms`);
+      frozenSince = 0;
+    }
+    lastChange = now;
+    dumped = false;
+    probed = false;
+    stillAt = 0;
+    return;
+  }
+
+  const gap = now - lastChange;
+  if (!frozenSince && gap >= 2000) {
+    frozenSince = now - gap;
+    stillAt = now;
+    dumped = true;
+    write(`freeze-begin pid=${pid} gap=${gap}ms last=${readPath()} phases=${dumpPhases(8)}`);
+  }
+  if (gap >= 5000 && !probed) {
+    probed = true;
+    probe();
+  }
+  if (frozenSince && now - stillAt >= 15000) {
+    stillAt = now;
+    write(`freeze-still pid=${pid} total=${now - frozenSince}ms phases=${dumpPhases(8)}`);
+  }
+}, 200);
 
 timer.unref();
 parentPort.on('message', (msg) => {
