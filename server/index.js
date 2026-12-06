@@ -655,10 +655,11 @@ function roomList() {
 function roomListFull() {
   const list = roomList();
   const seen = new Set(list.map((r) => Number(r.rid)));
-  // 房间汇总（全表按 rid 聚合）冷页能到 30 秒，放 stats worker 里算，主线程只读缓存。
-  const summary = (statsService.getRooms && statsService.getRooms()) || store.messageRoomSummary();
+  // 房间汇总（全表按 rid 聚合）冷页能到 30 秒：只读缓存/持久化快照，绝不回退到同步查询。
+  const summary = statsService.getRooms ? statsService.getRooms() : null;
+  if (!summary) statsService.requestRooms();
   const counts = new Map();
-  for (const o of summary) {
+  for (const o of summary || []) {
     counts.set(o.rid, o.n);
     if (seen.has(o.rid)) continue;
     list.push({
@@ -685,8 +686,11 @@ function roomListFull() {
     if (r.live === false && r.status !== 'stopped' && r.status !== 'vod' && r.status !== 'archived') {
       r.status = 'saved';
     }
-    const n = counts.get(Number(r.rid));
-    if (n != null) r.stored = n;
+    if (!summary) r.stored = null;
+    else {
+      const n = counts.get(Number(r.rid));
+      r.stored = n != null ? n : 0;
+    }
   }
   return list;
 }

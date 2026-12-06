@@ -9,7 +9,7 @@ const { parentPort, workerData } = require('node:worker_threads');
 const fs = require('node:fs');
 const { Store } = require('./db');
 
-const { dbPath, mode, needRooms } = workerData || {};
+const { dbPath, mode } = workerData || {};
 let store = null;
 
 function timed(fn) {
@@ -60,15 +60,6 @@ try {
       impl: 'merged',
       durMs: m.ms + t.ms,
     };
-  }
-  if (needRooms) {
-    try {
-      const r0 = process.hrtime.bigint();
-      out.rooms = store.messageRoomSummary({ fresh: true });
-      out.roomsMs = Math.round(Number(process.hrtime.bigint() - r0) / 1e6);
-    } catch (err) {
-      out.roomsError = err.message;
-    }
   }
   parentPort.postMessage({ ok: true, stats: out });
 } catch (err) {
