@@ -9,6 +9,8 @@
 
 const path = require('node:path');
 const { Worker } = require('node:worker_threads');
+const { phase } = require('./watchdog');
+const { PH } = require('./phases');
 
 const MIN_INTERVAL_MS = 30 * 1000;
 const PERSIST_EVERY_MS = 60 * 1000;
@@ -97,7 +99,9 @@ class StatsService {
     if (!force && now - this.lastPersist < PERSIST_EVERY_MS) return;
     this.lastPersist = now;
     try {
+      phase(PH.META_WRITE_BEGIN);
       this.store.metaSet(META_KEY, JSON.stringify(this.snapshot));
+      phase(PH.META_WRITE_END);
     } catch (err) {
       this.log(`[统计] 快照落盘失败：${err.message}`);
     }

@@ -4,6 +4,8 @@
 
 const { EventEmitter } = require('node:events');
 const { DanmuClient, fetchRoomInfo } = require('./douyu');
+const { phase } = require('./watchdog');
+const { PH } = require('./phases');
 
 const FLUSH_MS = 800;
 const FLUSH_MAX = 400;
@@ -252,11 +254,13 @@ class Collector extends EventEmitter {
     this.buffer = [];
     try {
       const res = this.store.insertBatch(rows);
+      phase(PH.AFTER_INSERT_BEGIN, rows.length);
       this.dropped = (this.dropped || 0) + res.dupes;
       if (res.inserted) {
         this.store.touchRooms(rows);
         this.emit('messages', rows);
       }
+      phase(PH.AFTER_INSERT_END);
     } catch (err) {
       // 库文件被外部删掉/挪走：不能再写了。SQLite 会在原路径静默建一个空库，
       // 继续写等于把数据丢进新库、历史全没，而界面看不出异常；采集器内存里的房间

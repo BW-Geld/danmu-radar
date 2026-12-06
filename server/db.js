@@ -682,7 +682,11 @@ class Store {
         console.log(`[写] insertBatch rows=${rows.length} begin=${beginMs.toFixed(0)}ms rows=${rowsMs.toFixed(0)}ms commit=${commitMs.toFixed(0)}ms total=${totalMs.toFixed(0)}ms`);
       }
     } catch (err) {
-      this.exec('ROLLBACK');
+      try {
+        this.exec('ROLLBACK');
+      } catch (e2) {
+        err.message += ` (rollback: ${e2.message})`;
+      }
       throw err;
     }
     return { attempted: rows.length, inserted, dupes: rows.length - inserted };
@@ -722,12 +726,16 @@ class Store {
       const fc0 = process.hrtime.bigint();
       this.exec('COMMIT');
       const fCommitMs = Number(process.hrtime.bigint() - fc0) / 1e6;
-      const fTotalMs = Number(process.hrtime.bigint() - f0) / 1e6 + delMs;
+      const fTotalMs = Number(process.hrtime.bigint() - f0) / 1e6;
       if (fTotalMs > 200) {
-        console.log(`[写] rebuildFloods events=${n} delete=${delMs.toFixed(0)}ms loop=${insMs.toFixed(0)}ms commit=${fCommitMs.toFixed(0)}ms total=${fTotalMs.toFixed(0)}ms`);
+        console.log(`[写] insertDupes events=${n} loop=${insMs.toFixed(0)}ms commit=${fCommitMs.toFixed(0)}ms total=${fTotalMs.toFixed(0)}ms`);
       }
     } catch (err) {
-      this.exec('ROLLBACK');
+      try {
+        this.exec('ROLLBACK');
+      } catch (e2) {
+        err.message += ` (rollback: ${e2.message})`;
+      }
       throw err;
     }
     return n;
@@ -853,6 +861,7 @@ class Store {
 
   /** 写一半：短事务，只做 DELETE + 36 行 INSERT；必须在主线程（唯一写者）。 */
   _applyFloodEvents({ events = [], scanFrom = 0, rid = 0, candidates = 0, minCount = 6 } = {}) {
+    phase(PH.F_APPLY_BEGIN, events.length);
     const stat = this.db.prepare(
       `SELECT COUNT(*) AS c, COUNT(DISTINCT uid) AS u, MIN(cst) AS f
        FROM messages WHERE rid = ? AND ntxt = ? AND kind = 'chat' AND cst >= ? AND cst < ?`
@@ -868,7 +877,7 @@ class Store {
     if (rid) this.db.prepare('DELETE FROM flood_events WHERE event_start >= ? AND rid = ?').run(scanFrom, Number(rid));
     else this.db.prepare('DELETE FROM flood_events WHERE event_start >= ?').run(scanFrom);
     const delMs = Number(process.hrtime.bigint() - del0) / 1e6;
-    phase(PH.F_DELETE, Math.round(delMs));
+    phase(PH.F_APPLY_DELETE, Math.round(delMs));
 
     const ins = this.stmt(
       `INSERT OR REPLACE INTO flood_events
@@ -903,9 +912,15 @@ class Store {
         );
         n++;
       }
+      phase(PH.F_APPLY_INSERT, n);
       this.exec('COMMIT');
+      phase(PH.F_APPLY_COMMIT, n);
     } catch (err) {
-      this.exec('ROLLBACK');
+      try {
+        this.exec('ROLLBACK');
+      } catch (e2) {
+        err.message += ` (rollback: ${e2.message})`;
+      }
       throw err;
     }
     const applyMs = Number(process.hrtime.bigint() - f0) / 1e6;
@@ -2939,7 +2954,11 @@ class Store {
       for (const r of rows) upd.run(classify(r.txt || ''), stemOf(r.txt || ''), keyOf(r.txt), r.id);
       this.exec('COMMIT');
     } catch (err) {
-      this.exec('ROLLBACK');
+      try {
+        this.exec('ROLLBACK');
+      } catch (e2) {
+        err.message += ` (rollback: ${e2.message})`;
+      }
       throw err;
     }
     return rows.length;
