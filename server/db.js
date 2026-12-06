@@ -166,6 +166,7 @@ CREATE TABLE IF NOT EXISTS flood_events (
 CREATE INDEX IF NOT EXISTS idx_flood_rid_time ON flood_events(rid, event_start);
 CREATE INDEX IF NOT EXISTS idx_flood_phrase   ON flood_events(phrase);
 CREATE INDEX IF NOT EXISTS idx_flood_stem     ON flood_events(rid, stem);
+CREATE INDEX IF NOT EXISTS idx_flood_start    ON flood_events(event_start);
 
 -- 采集缺口：断线期间的数据是**永久丢失**的（实测斗鱼不补发），所以必须记下来。
 -- 只在「重连成功」时写一条，from=断线前最后一条消息的时间，to=重连成功的时间。
@@ -248,13 +249,8 @@ function open(dbPath = DB_PATH, { readOnly = false } = {}) {
     db.exec("ALTER TABLE gaps ADD COLUMN reason TEXT NOT NULL DEFAULT 'reconnect'");
   }
   db.exec('CREATE INDEX IF NOT EXISTS idx_msg_topic ON messages(rid, topic, cst)');
-  // 回填只用这一列：部分索引让「topic IS NULL 扫全表」变成小范围扫。
-  // 但建索引本身要扫全表（实测 969MB 库冷态 259 秒），只在真的需要回填时建；
-  // 已经回填过的库（meta.topic_v1 存在）直接跳过，别把启动卡死。
-  const topicBackfilled = db.prepare("SELECT 1 AS ok FROM meta WHERE k = 'topic_v1'").get();
-  if (!topicBackfilled) {
-    db.exec('CREATE INDEX IF NOT EXISTS idx_msg_topic_null ON messages(id) WHERE topic IS NULL');
-  }
+  // 回填用 id 游标扫主键，不再依赖 topic 部分索引（建索引要全表扫，969MB 冷库实测 259 秒）。
+  db.exec('DROP INDEX IF EXISTS idx_msg_topic_null');
   db.exec('CREATE INDEX IF NOT EXISTS idx_msg_stem  ON messages(rid, stem, cst)');
   // 检索结果「展开」查的是跨房间的说法（不带 rid），上面那个索引第一列是 rid，
   // 用不上；这里按 stem 打头再建一个，查询计划才能走索引而不是全表扫。
@@ -2937,11 +2933,13 @@ class Store {
    * 给历史数据补 topic / stem，并修掉「归一化为空」的旧 ntxt（旧版把它们存成空串，
    * 导致纯表情弹幕检索不到、也算不进弹幕潮）。每次最多 limit 行，由调用方循环到返回 0。
    */
-  /** 只读：取一批还没回填 topic 的行（走 idx_msg_topic_null 部分索引）。 */
-  pendingTopicRows(limit = 500) {
+  /** 只读：按主键游标取一批还没回填 topic/stem 的行；永远不会全表扫。 */
+  pendingTopicRows(limit = 500, afterId = 0) {
     return this.db
-      .prepare("SELECT id, txt FROM messages WHERE kind = 'chat' AND topic IS NULL LIMIT ?")
-      .all(Math.max(1, Number(limit) || 500));
+      .prepare(
+        "SELECT id, txt FROM messages WHERE id > ? AND kind = 'chat' AND (topic IS NULL OR stem IS NULL) ORDER BY id LIMIT ?"
+      )
+      .all(Number(afterId) || 0, Math.max(1, Number(limit) || 500));
   }
 
   /** 主线程写：把 worker 算好的 topic/stem/ntxt 按 200 行一个小事务写回。 */

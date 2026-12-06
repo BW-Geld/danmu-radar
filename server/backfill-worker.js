@@ -18,8 +18,9 @@ async function main() {
   }
   const batch = Math.max(100, Math.min(2000, Number(workerData.batch) || 500));
   let total = 0;
+  let lastId = 0;
   for (;;) {
-    const rows = store.pendingTopicRows(batch);
+    const rows = store.pendingTopicRows(batch, lastId);
     if (!rows.length) break;
     const out = rows.map((r) => ({
       id: r.id,
@@ -27,6 +28,7 @@ async function main() {
       stem: stemOf(r.txt || ''),
       ntxt: keyOf(r.txt || ''),
     }));
+    lastId = rows[rows.length - 1].id;
     total += out.length;
     parentPort.postMessage({ type: 'batch', rows: out, total });
     await new Promise((resolve) => parentPort.once('message', resolve)); // 等主线程写完再取下一批
