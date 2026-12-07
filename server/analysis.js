@@ -297,11 +297,6 @@ function search(store, opts = {}) {
   const synTerms = syn.map((s) => s.norm).filter(Boolean);
   let coocTerms = cooccur.map((c) => c.term);
   let allTerms = [exact, ...synTerms, ...coocTerms];
-  // 旧路径在剔除高频共现词之前就把第二段行取出来了；为保持页面与计数一致，
-  // 一旦发生剔除，第二段必须按剔除前的词表重取（只在超上限的查询上多扫一遍）。
-  const preDropCooc = coocTerms.slice();
-  const preDropList = cooccur.slice();
-
   // v2 已经把「精确+同义」物化成 hits1；共现词挖出来后要按 allTerms 重新物化一次，
   // 计数、分组和第二段行都从新的临时表读（hits2）。建不出来就整条回退到原 SQL。
   let hits = false;
@@ -378,16 +373,15 @@ function search(store, opts = {}) {
   }
 
   if (cooccur.length) {
-    const extra = dropped.length
-      ? store.searchMessages(preDropCooc, { rid, from, to, limit: Math.min(limit, 600) })
-      : hits
-        ? store.searchHits({ limit: Math.min(limit, 600), offset: 0 })
-        : store.searchMessages(coocTerms, { rid, from, to, limit: Math.min(limit, 600) });
+    // 剔除掉的高频词不再参与第二段：否则页面会出现计数里没有的「强相关」行
+    // （例：相关=3，却显示 48 条 niko/没事 的行）。
+    const extra = hits
+      ? store.searchHits({ limit: Math.min(limit, 600), offset: 0 })
+      : store.searchMessages(coocTerms, { rid, from, to, limit: Math.min(limit, 600) });
     for (const r of extra) {
       if (seen.has(r.id)) continue;
       const ntxt = keyOf(r.txt);
-      const finder = dropped.length ? preDropList : cooccur;
-      const hit = finder.find((c) => ntxt.includes(c.term));
+      const hit = cooccur.find((c) => ntxt.includes(c.term));
       if (!hit) continue;
       seen.add(r.id);
       out.push({
