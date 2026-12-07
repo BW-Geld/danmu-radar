@@ -18,12 +18,14 @@
  * 直接返回忙，避免连续超时叠出多个僵尸读事务挡住 checkpoint。
  */
 
+const os = require('node:os');
 const path = require('node:path');
 const fs = require('node:fs');
 const { Worker } = require('node:worker_threads');
 const analysis = require('./analysis');
 
 const WORKER_FILE = path.join(__dirname, 'search-worker.js');
+const WARM_FILE = path.join(__dirname, 'warm-worker.js');
 
 function envNum(name, fallback) {
   const n = Number(process.env[name]);
@@ -33,7 +35,11 @@ function envNum(name, fallback) {
 const DEFAULTS = {
   timeoutMs: envNum('DANMU_SEARCH_TIMEOUT_MS', 15000),
   // 冷启动首查预算：第一次成功检索之前放宽，避免机器 I/O 争用把首查直接打成 503。
-  firstTimeoutMs: envNum('DANMU_SEARCH_FIRST_TIMEOUT_MS', 60000),
+  // 冷盘上首次全表扫实测 206s；首查窗口给到 240s，成功一次后回到 15s。
+  firstTimeoutMs: envNum('DANMU_SEARCH_FIRST_TIMEOUT_MS', 240000),
+  warmDelayMs: envNum('DANMU_SEARCH_WARM_DELAY_MS', 120000),
+  warmChunk: envNum('DANMU_SEARCH_WARM_CHUNK', 20000),
+  warmGapMs: envNum('DANMU_SEARCH_WARM_GAP_MS', 50),
   exportTimeoutMs: envNum('DANMU_EXPORT_TIMEOUT_MS', 120000),
   queueLimit: envNum('DANMU_SEARCH_QUEUE', 3),
   queueWaitMs: envNum('DANMU_SEARCH_QUEUE_WAIT_MS', 10000),
@@ -60,6 +66,13 @@ let firstSearchDone = false;
 /** 超时/失败后没有真正停下的旧 worker：worker -> { at } */
 const dying = new Map();
 
+// ---- ntxt 预热（后台，检索优先） ----
+let warmTimer = null;
+let warmWorker = null;
+let warmCursor = 0;
+let warmStartAt = 0;
+let warmDone = false;
+
 function getState() {
   return {
     state,
@@ -77,6 +90,74 @@ function getState() {
 
 function err(code, message) {
   return { ok: false, code, error: message };
+}
+
+function warmSchedule(ms) {
+  if (warmTimer) clearTimeout(warmTimer);
+  warmTimer = setTimeout(warmTick, Math.max(0, ms));
+  if (warmTimer.unref) warmTimer.unref();
+}
+
+function startWarm() {
+  if (state === 'stopped' || warmDone || warmTimer || warmWorker) return;
+  try {
+    // 刚开机时页缓存是空的，meta 里的时间戳不可信：强制预热。
+    const freshBoot = os.uptime() * 1000 < 30 * 60 * 1000;
+    const at = freshBoot ? 0 : Number(cfg.store && cfg.store.metaGet('search_warm_at'));
+    if (at && Date.now() - at < 30 * 60 * 1000) {
+      warmDone = true;
+      log('[检索] ntxt 预热跳过（30 分钟内已预热）');
+      return;
+    }
+  } catch {
+    /* ignore */
+  }
+  warmStartAt = Date.now();
+  log(`[检索] ntxt 预热将在 ${Math.round(cfg.warmDelayMs / 1000)}s 后开始（后台，可被检索打断）`);
+  warmSchedule(cfg.warmDelayMs);
+}
+
+function warmTick() {
+  warmTimer = null;
+  if (state === 'stopped' || warmDone) return;
+  if (inflight || queue.length) {
+    warmSchedule(1000);
+    return;
+  }
+  const w = new Worker(WARM_FILE, {
+    workerData: { dbPath: cfg.dbPath, fromId: warmCursor, limit: cfg.warmChunk },
+  });
+  warmWorker = w;
+  w.once('message', (msg) => {
+    warmWorker = null;
+    try {
+      w.terminate();
+    } catch {
+      /* ignore */
+    }
+    if (!msg || !msg.ok) {
+      log(`[检索] ntxt 预热失败：${(msg && msg.error) || 'unknown'}`);
+      warmSchedule(60000);
+      return;
+    }
+    warmCursor = msg.lastId || warmCursor;
+    if (msg.n < cfg.warmChunk) {
+      warmDone = true;
+      log(`[检索] ntxt 预热完成 ${Date.now() - warmStartAt}ms（到 id=${warmCursor}）`);
+      try {
+        if (cfg.store) cfg.store.metaSet('search_warm_at', String(Date.now()));
+      } catch {
+        /* ignore */
+      }
+      return;
+    }
+    warmSchedule(cfg.warmGapMs);
+  });
+  w.once('error', (err) => {
+    warmWorker = null;
+    log(`[检索] ntxt 预热错误：${err.message}`);
+    warmSchedule(60000);
+  });
 }
 
 function whenReady() {
@@ -409,6 +490,18 @@ function stop() {
     clearTimeout(retryTimer);
     retryTimer = null;
   }
+  if (warmTimer) {
+    clearTimeout(warmTimer);
+    warmTimer = null;
+  }
+  if (warmWorker) {
+    try {
+      warmWorker.terminate();
+    } catch {
+      /* ignore */
+    }
+    warmWorker = null;
+  }
   if (inflight) {
     const entry = inflight;
     inflight = null;
@@ -443,6 +536,9 @@ function init(options = {}) {
   // init 也可以用来在 stop() 之后重启一个实例；stop 是终止态，这里要显式复位。
   state = 'idle';
   firstSearchDone = false;
+  warmCursor = 0;
+  warmDone = false;
+  cfg.store = options.store || null;
   if (retryTimer) {
     clearTimeout(retryTimer);
     retryTimer = null;
@@ -452,4 +548,4 @@ function init(options = {}) {
   spawn();
 }
 
-module.exports = { init, search, exportCsv, invalidate, restart, stop, whenReady, getState, DEFAULTS };
+module.exports = { init, search, exportCsv, invalidate, restart, stop, whenReady, getState, startWarm, DEFAULTS };

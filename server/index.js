@@ -2742,6 +2742,7 @@ server.listen(PORT, HOST, async () => {
   // search-service 排队，超时/不可用返回 503，不阻塞启动。
   searchService.init({
     dbPath: store.path,
+    store,
     log: (m) => console.warn(m),
     checkpoint: () => {
       try {
@@ -2751,6 +2752,7 @@ server.listen(PORT, HOST, async () => {
       }
     },
   });
+  searchService.startWarm();
   timing.mark('search-service-init');
   statsService.init({ store, log: (m) => console.warn(m) });
   timing.mark('stats-service-init');

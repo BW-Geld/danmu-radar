@@ -834,6 +834,10 @@ async function runSearch() {
   const results = $('#s-results');
   results.textContent = '';
   results.append(loadingBlock('正在检索…'));
+  const hintTimer = setTimeout(() => {
+    if (seq !== searchSeq) return;
+    summary.append(h('span', 'tag note', COPY.SEARCH.firstHint));
+  }, 5000);
 
   try {
     const d = await api('/api/search?' + searchParams().toString());
@@ -847,6 +851,7 @@ async function runSearch() {
     results.textContent = '';
     results.append(errorBlock('检索失败', err.message, () => runSearch()));
   } finally {
+    clearTimeout(hintTimer);
     if (seq === searchSeq) {
       btn.disabled = false;
       btn.textContent = '检索';
@@ -872,18 +877,24 @@ function renderSummary(d) {
     box.append(h('span', 'tag', d.error || '没有结果'));
     return;
   }
-  box.append(h('span', 'tag accent', `「${d.query}」共 ${fmtNum(d.total)} 条`));
+  const qCounts = d.counts || {};
+  const totalTag = h(
+    'span',
+    'tag accent',
+    qCounts.exact != null
+      ? COPY.fill(COPY.SEARCH.totalBreakdown, {
+          q: d.query,
+          exact: fmtNum(qCounts.exact || 0),
+          synonym: fmtNum(qCounts.synonym || 0),
+          cooccur: fmtNum(qCounts.cooccur || 0),
+        })
+      : COPY.fill(COPY.SEARCH.totalOnly, { q: d.query, n: fmtNum(d.total) })
+  );
+  totalTag.title = COPY.fill(COPY.SEARCH.relatedTip, { q: d.query });
+  box.append(totalTag);
   if (d.truncated) {
     box.append(h('span', 'tag note', `列表只显示最近 ${fmtNum(d.shown)} 条，导出 CSV 取全量`));
   }
-  const numTag = (label, n) => {
-    const el = h('span', 'tag', `${label} `);
-    el.append(h('b', '', String(n)));
-    return el;
-  };
-  box.append(numTag('精确', d.counts.exact || 0));
-  if (d.counts.synonym) box.append(numTag('同义', d.counts.synonym));
-  if (d.counts.cooccur) box.append(numTag('强相关', d.counts.cooccur));
   if (d.terms.length > 1) {
     for (const t of d.terms.slice(1)) box.append(h('span', 'tag', `扩展：${t}`));
   }

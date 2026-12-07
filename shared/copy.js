@@ -137,7 +137,11 @@
 
     /** 检索服务不可用时的提示（`/api/search` 返回 503，前端直接显示） */
     SEARCH: {
-      timeout: '检索超时，请缩小时间范围后重试',
+      timeout: '数据正在从磁盘读取，请稍后重试',
+      totalBreakdown: '「{q}」精确 {exact} · 同义 {synonym} · 相关 {cooccur}',
+      totalOnly: '「{q}」共 {n} 条',
+      relatedTip: '相关 = 同场共现挖出的短语，本身不含「{q}」',
+      firstHint: '首次检索需要从磁盘读取全部历史，可能要几分钟；之后会快很多',
       unavailable: '检索暂不可用，请稍后重试',
       queueTimeout: '检索排队超时，请稍后重试',
       busy: '检索忙，请稍后重试',
