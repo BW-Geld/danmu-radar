@@ -18,6 +18,9 @@ const DB_PATH = process.env.DANMU_DB || path.join(DATA_DIR, 'danmaku.db');
 // 检索物化的命中上限：超过就回退到原 SQL，保证计数与分组永远是精确值。
 // 故意不暴露给调用方 —— 让调用方传 cap 会诱使有人按 limit 传小值，直接把快路径关掉。
 const SEARCH_HITS_CAP = Number(process.env.DANMU_SEARCH_HITS_CAP || 50000);
+const SAMPLE_CACHE = new Map();
+const SAMPLE_TTL = 60 * 1000;
+const SAMPLE_MAX = 200;
 
 /**
  * 弹幕指纹。斗鱼的 chatmsg 里没有唯一 ID（实测字段只有 uid/nn/txt/cst/level/bnn/bl/brid/col/ic），
@@ -1402,6 +1405,43 @@ class Store {
        ORDER BY cst DESC LIMIT ? OFFSET ?`;
     args.push(Math.min(Number(limit) || 300, Number(cap) || 2000), Number(offset) || 0);
     return this.db.prepare(sql).all(...args);
+  }
+
+  /**
+   * 估算稀有度：按 id 顺读最近 n 行（顺序 I/O，比随机点查便宜一个数量级）。
+   * 只用于决定走不走物化快路径；结果按词表缓存 60 秒。
+   */
+  countSample(terms, { n = 4000 } = {}) {
+    const list = (terms || []).map(String).filter(Boolean);
+    if (!list.length) return 0;
+    const size = Math.min(Number(n) || 4000, 20000);
+    const key = list.join('|') + '#' + size;
+    const hit = SAMPLE_CACHE.get(key);
+    if (hit && Date.now() - hit.at < SAMPLE_TTL) return hit.n;
+    const rows = this.db
+      .prepare('SELECT ntxt FROM messages WHERE id >= (SELECT MAX(id) FROM messages) - ?')
+      .all(size);
+    let c = 0;
+    for (const r of rows) {
+      const s = String(r.ntxt || '');
+      if (list.some((t) => s.includes(t))) c++;
+    }
+    if (SAMPLE_CACHE.size >= SAMPLE_MAX) SAMPLE_CACHE.delete(SAMPLE_CACHE.keys().next().value);
+    SAMPLE_CACHE.set(key, { at: Date.now(), n: c });
+    return c;
+  }
+
+  /**
+   * 从物化表取行：排序列与 searchMessages 一致（cst desc；同 cst 按 id desc，
+   * 对齐 idx_msg_cst 反向扫的 rowid 顺序）。
+   */
+  searchHits({ limit = 300, offset = 0, cap = 2000 } = {}) {
+    return this.db
+      .prepare(
+        `SELECT id, rid, room_name, uid, nn, txt, cst, level, bnn, bl, brid, kind, source
+         FROM hits ORDER BY cst DESC, id DESC LIMIT ? OFFSET ?`
+      )
+      .all(Math.min(Number(limit) || 300, Number(cap) || 2000), Number(offset) || 0);
   }
 
   /**

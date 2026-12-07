@@ -208,6 +208,8 @@ function search(store, opts = {}) {
   if (!exact) return { ok: false, error: '请输入关键词', rows: [], total: 0 };
 
   const limit = Math.min(Number(opts.limit) || 200, 1000);
+  // offset 只作用于第一段（精确/同义）行；共现第二路仍从第一页取，和旧行为一致。
+  const offset = Math.max(0, Number(opts.offset) || 0);
   const rid = opts.rid ? Number(opts.rid) : null;
   const from = opts.from ? Number(opts.from) : null;
   const to = opts.to ? Number(opts.to) : null;
@@ -218,6 +220,7 @@ function search(store, opts = {}) {
     store.path || '',
     raw,
     limit,
+    offset,
     rid || 0,
     from || 0,
     to || 0,
@@ -234,7 +237,33 @@ function search(store, opts = {}) {
   const syn = synWords.map((w) => ({ word: w, norm: normalize(w) })).filter((s) => s.norm && s.norm !== exact);
 
   const terms = [exact, ...syn.map((s) => s.norm)];
-  const rows = store.searchMessages(terms, { rid, from, to, limit: Math.min(Math.max(limit * 2, 400), 1200) });
+  const rowsLimit = Math.min(Math.max(limit * 2, 400), 1200);
+  // v2：精确+同义的命中先物化成 hits1，第一段行也从临时表取，不再沿 idx_msg_cst 回表。
+  // 建表失败或超上限就退回原 SQL；回退路径完整保留。
+  let v2 = false;
+  let built1N = 0;
+  let rows;
+  // v2 只对稀有词有收益：高频词走原索引路径几十毫秒就够，白建一次物化表反而慢 1 秒以上。
+  // 用最近 5 万条估密度（50k 里 <=150 次命中 ≈ 全库 <=0.3%），估不准时退回原路径更安全。
+  const V2_MAX_SAMPLE = 12;
+  let sampleHits = Infinity;
+  try {
+    sampleHits = store.countSample([exact, ...syn.map((s) => s.norm)], { n: 4000 });
+  } catch { /* 估算失败就按高频处理 */ }
+  try {
+    const built1 = sampleHits <= V2_MAX_SAMPLE ? store.buildHits([exact, ...syn.map((s) => s.norm)], { rid, from, to }) : null;
+    built1N = built1 ? built1.n : 0;
+    if (built1 && !built1.truncated) {
+      rows = store.searchHits({ limit: rowsLimit, offset });
+      v2 = true;
+    }
+  } catch (err) {
+    opts.log && opts.log(`[检索] 精确/同义物化失败，回退原 SQL：${err.message}`);
+    store.dropHits();
+  }
+  if (!v2) {
+    rows = store.searchMessages(terms, { rid, from, to, limit: rowsLimit, offset });
+  }
 
   const seen = new Set();
   const out = [];
@@ -265,13 +294,100 @@ function search(store, opts = {}) {
     cooccurNote = COPY.SEARCH.cooccurTooFewHits;
   }
 
+  const synTerms = syn.map((s) => s.norm).filter(Boolean);
+  let coocTerms = cooccur.map((c) => c.term);
+  let allTerms = [exact, ...synTerms, ...coocTerms];
+  // 旧路径在剔除高频共现词之前就把第二段行取出来了；为保持页面与计数一致，
+  // 一旦发生剔除，第二段必须按剔除前的词表重取（只在超上限的查询上多扫一遍）。
+  const preDropCooc = coocTerms.slice();
+  const preDropList = cooccur.slice();
+
+  // v2 已经把「精确+同义」物化成 hits1；共现词挖出来后要按 allTerms 重新物化一次，
+  // 计数、分组和第二段行都从新的临时表读（hits2）。建不出来就整条回退到原 SQL。
+  let hits = false;
+  const dropped = [];
+  if (v2 && cooccur.length) {
+    const sumCooc = cooccur.reduce((a, c) => a + Number(c.count || 0), 0);
+    const tooBig = cooccur.filter((c) => Number(c.count) > COOC_MAX_HITS);
+    if (tooBig.length && built1N + sumCooc > SEARCH_HITS_CAP) {
+      opts.log && opts.log(`[检索] 命中超过上限，尝试剔除高频共现词：${raw}`);
+      const dropSet = new Set(tooBig.map((c) => c.term));
+      for (const c of tooBig) dropped.push({ term: c.term, n: Number(c.count) });
+      coocTerms = coocTerms.filter((term) => !dropSet.has(term));
+      cooccur = cooccur.filter((c) => !dropSet.has(c.term));
+      allTerms = [exact, ...synTerms, ...coocTerms];
+      opts.log &&
+        opts.log(
+          `[检索] 剔除高频强相关词 ${dropped.length} 个：${dropped.map((d) => `${d.term}(${d.n})`).join(', ')}`
+        );
+      if (!cooccurNote) cooccurNote = fill(COPY.SEARCH.cooccurDropped, { n: dropped.length });
+    }
+  }
+  if (v2 && !cooccur.length) {
+    hits = true; // hits1 的 WHERE 恰好就是 exact+同义，直接复用
+  } else {
+    try {
+      let built = store.buildHits(allTerms, { rid, from, to });
+      if (built.truncated) {
+        opts.log && opts.log(`[检索] 命中超过上限，尝试剔除高频共现词：${raw}`);
+        // 两轮：第一轮剔掉所有 > COOC_MAX_HITS 的，第二轮再剔剩下最大的一个。
+        for (let pass = 0; pass < 2 && !hits && coocTerms.length; pass++) {
+          const detail = store.countTerms(coocTerms, { rid, from, to });
+          const sorted = detail.slice().sort((a, b) => b.n - a.n);
+          const drop = pass === 0 ? sorted.filter((d) => d.n > COOC_MAX_HITS) : sorted.slice(0, 1);
+          if (!drop.length) break;
+          const dropSet = new Set(drop.map((d) => d.term));
+          for (const d of drop) dropped.push(d);
+          coocTerms = coocTerms.filter((term) => !dropSet.has(term));
+          const kept = new Set(coocTerms);
+          cooccur = cooccur.filter((c) => kept.has(c.term));
+          allTerms = [exact, ...synTerms, ...coocTerms];
+          built = store.buildHits(allTerms, { rid, from, to });
+          if (!built.truncated) hits = true;
+        }
+      } else {
+        hits = true;
+      }
+      if (!hits) {
+        opts.log && opts.log(`[检索] 剔除后仍超过上限，回退精确路径：${raw}`);
+      } else if (dropped.length) {
+        opts.log &&
+          opts.log(
+            `[检索] 剔除高频强相关词 ${dropped.length} 个：${dropped.map((d) => `${d.term}(${d.n})`).join(', ')}`
+          );
+        if (!cooccurNote) cooccurNote = fill(COPY.SEARCH.cooccurDropped, { n: dropped.length });
+      }
+    } catch (err) {
+      opts.log && opts.log(`[检索] 命中物化失败，回退精确路径：${err.message}`);
+    }
+  }
+
+  // v2 的第一段行只含精确+同义；allTerms 物化失败时必须整条退回原 SQL 重取，
+  // 否则共现那一路会漏行，计数和页面就不是同一批命中。
+  if (v2 && !hits) {
+    store.dropHits();
+    out.length = 0;
+    seen.clear();
+    const r1 = store.searchMessages(terms, { rid, from, to, limit: rowsLimit, offset });
+    for (const r of r1) {
+      const ntxt = keyOf(r.txt);
+      const reason = reasonOf(ntxt, exact, syn);
+      seen.add(r.id);
+      out.push({ ...r, reason: reason.label, reasonType: reason.type });
+    }
+  }
+
   if (cooccur.length) {
-    const terms2 = cooccur.map((c) => c.term);
-    const extra = store.searchMessages(terms2, { rid, from, to, limit: Math.min(limit, 600) });
+    const extra = dropped.length
+      ? store.searchMessages(preDropCooc, { rid, from, to, limit: Math.min(limit, 600) })
+      : hits
+        ? store.searchHits({ limit: Math.min(limit, 600), offset: 0 })
+        : store.searchMessages(coocTerms, { rid, from, to, limit: Math.min(limit, 600) });
     for (const r of extra) {
       if (seen.has(r.id)) continue;
       const ntxt = keyOf(r.txt);
-      const hit = cooccur.find((c) => ntxt.includes(c.term));
+      const finder = dropped.length ? preDropList : cooccur;
+      const hit = finder.find((c) => ntxt.includes(c.term));
       if (!hit) continue;
       seen.add(r.id);
       out.push({
@@ -283,52 +399,6 @@ function search(store, opts = {}) {
   }
 
   out.sort((a, b) => b.cst - a.cst);
-
-  // 计数走 SQL，不是数这一页的行。三路召回本身就重叠（精确命中的句子常常也含同义词），
-  // 用 exclude 做互斥，保证「共 N 条」是真实条数——否则 limit=5 时总数会被页面大小骗成 18。
-  const synTerms = syn.map((s) => s.norm).filter(Boolean);
-  let coocTerms = cooccur.map((c) => c.term);
-  let allTerms = [exact, ...synTerms, ...coocTerms];
-
-  // 一次全表扫把命中物化到临时表，计数和分组都从它读，不再各扫一遍。
-  // 表必须建在强相关词挖出来之后：cooccur 那一路的计数和分组也要算进去。
-  // 命中超过上限就回退原 SQL —— 数据不能被截断，否则计数/分组会静默变少。
-  let hits = false;
-  const dropped = [];
-  try {
-    let built = store.buildHits(allTerms, { rid, from, to });
-    if (built.truncated) {
-      opts.log && opts.log(`[检索] 命中超过上限，尝试剔除高频共现词：${raw}`);
-      // 两轮：第一轮剔掉所有 > COOC_MAX_HITS 的，第二轮再剔剩下最大的一个。
-      for (let pass = 0; pass < 2 && !hits && coocTerms.length; pass++) {
-        const detail = store.countTerms(coocTerms, { rid, from, to });
-        const sorted = detail.slice().sort((a, b) => b.n - a.n);
-        const drop = pass === 0 ? sorted.filter((d) => d.n > COOC_MAX_HITS) : sorted.slice(0, 1);
-        if (!drop.length) break;
-        const dropSet = new Set(drop.map((d) => d.term));
-        for (const d of drop) dropped.push(d);
-        coocTerms = coocTerms.filter((term) => !dropSet.has(term));
-        const kept = new Set(coocTerms);
-        cooccur = cooccur.filter((c) => kept.has(c.term));
-        allTerms = [exact, ...synTerms, ...coocTerms];
-        built = store.buildHits(allTerms, { rid, from, to });
-        if (!built.truncated) hits = true;
-      }
-    } else {
-      hits = true;
-    }
-    if (!hits) {
-      opts.log && opts.log(`[检索] 剔除后仍超过上限，回退精确路径：${raw}`);
-    } else if (dropped.length) {
-      opts.log &&
-        opts.log(
-          `[检索] 剔除高频强相关词 ${dropped.length} 个：${dropped.map((d) => `${d.term}(${d.n})`).join(', ')}`
-        );
-      if (!cooccurNote) cooccurNote = fill(COPY.SEARCH.cooccurDropped, { n: dropped.length });
-    }
-  } catch (err) {
-    opts.log && opts.log(`[检索] 命中物化失败，回退精确路径：${err.message}`);
-  }
 
   let counts;
   let groups;
@@ -343,8 +413,6 @@ function search(store, opts = {}) {
       hits,
     });
 
-    // 列表按句聚合：弹幕潮里 24 个人刷同一句，逐条铺开等于没排序。
-    // 条数是 SQL 真值（不是这一页），展开时才看具体是谁。
     groups = store
       .groupByTerms(allTerms, { rid, from, to, limit: Math.min(limit, 200), hits })
       .map((g) => {
@@ -363,7 +431,7 @@ function search(store, opts = {}) {
     // 临时表必须清：同一连接上残留会让下一次检索读到上一次的命中。
     store.dropHits();
   }
-  const total = counts.exact + counts.synonym + counts.cooccur;
+    const total = counts.exact + counts.synonym + counts.cooccur;
 
   const result = {
     ok: true,
