@@ -4,6 +4,7 @@
 
 const { normalize, keyOf, phraseTokens, segmentsOf, entropy, stem } = require('./text');
 const lexicon = require('./lexicon');
+const { SEARCH_HITS_CAP } = require('./db');
 const COPY = require('../shared/copy');
 const T = COPY.EVIDENCE;
 const fill = COPY.fill;
@@ -238,6 +239,14 @@ function search(store, opts = {}) {
 
   const terms = [exact, ...syn.map((s) => s.norm)];
   const rowsLimit = Math.min(Math.max(limit * 2, 400), 1200);
+  // 物化是检索的主成本（实测暖 2.4s、冷更久），单独记一行，出问题能看出是它还是别段。
+  const buildHitsTimed = (ts) => {
+    const t = process.hrtime.bigint();
+    const built = store.buildHits(ts, { rid, from, to });
+    const ms = Number(process.hrtime.bigint() - t) / 1e6;
+    if (opts.log) opts.log(`[检索] buildHits ${ms.toFixed(0)}ms n=${built.n} terms=${ts.length}`);
+    return built;
+  };
   // v2：精确+同义的命中先物化成 hits1，第一段行也从临时表取，不再沿 idx_msg_cst 回表。
   // 建表失败或超上限就退回原 SQL；回退路径完整保留。
   let v2 = false;
@@ -251,7 +260,7 @@ function search(store, opts = {}) {
     sampleHits = store.countSample([exact, ...syn.map((s) => s.norm)], { n: 4000 });
   } catch { /* 估算失败就按高频处理 */ }
   try {
-    const built1 = sampleHits <= V2_MAX_SAMPLE ? store.buildHits([exact, ...syn.map((s) => s.norm)], { rid, from, to }) : null;
+    const built1 = sampleHits <= V2_MAX_SAMPLE ? buildHitsTimed([exact, ...syn.map((s) => s.norm)]) : null;
     built1N = built1 ? built1.n : 0;
     if (built1 && !built1.truncated) {
       rows = store.searchHits({ limit: rowsLimit, offset });
@@ -322,7 +331,7 @@ function search(store, opts = {}) {
     hits = true; // hits1 的 WHERE 恰好就是 exact+同义，直接复用
   } else {
     try {
-      let built = store.buildHits(allTerms, { rid, from, to });
+      let built = buildHitsTimed(allTerms);
       if (built.truncated) {
         opts.log && opts.log(`[检索] 命中超过上限，尝试剔除高频共现词：${raw}`);
         // 两轮：第一轮剔掉所有 > COOC_MAX_HITS 的，第二轮再剔剩下最大的一个。
@@ -337,7 +346,7 @@ function search(store, opts = {}) {
           const kept = new Set(coocTerms);
           cooccur = cooccur.filter((c) => kept.has(c.term));
           allTerms = [exact, ...synTerms, ...coocTerms];
-          built = store.buildHits(allTerms, { rid, from, to });
+          built = buildHitsTimed(allTerms);
           if (!built.truncated) hits = true;
         }
       } else {

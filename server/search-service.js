@@ -33,9 +33,9 @@ function envNum(name, fallback) {
 }
 
 const DEFAULTS = {
-  timeoutMs: envNum('DANMU_SEARCH_TIMEOUT_MS', 15000),
+  timeoutMs: envNum('DANMU_SEARCH_TIMEOUT_MS', 30000),
   // 冷启动首查预算：第一次成功检索之前放宽，避免机器 I/O 争用把首查直接打成 503。
-  // 冷盘上首次全表扫实测 206s；首查窗口给到 240s，成功一次后回到 15s。
+  // 冷盘上首次全表扫实测 206s；首查窗口给到 240s，成功一次后回到 30s。
   firstTimeoutMs: envNum('DANMU_SEARCH_FIRST_TIMEOUT_MS', 240000),
   // 120s 太晚：重启后的首搜会整段落在冷盘上（实测 55.9s）。rooms 全表扫已删除，30s 起预热代价可控。
   warmDelayMs: envNum('DANMU_SEARCH_WARM_DELAY_MS', 30000),
@@ -44,6 +44,8 @@ const DEFAULTS = {
   exportTimeoutMs: envNum('DANMU_EXPORT_TIMEOUT_MS', 120000),
   queueLimit: envNum('DANMU_SEARCH_QUEUE', 3),
   queueWaitMs: envNum('DANMU_SEARCH_QUEUE_WAIT_MS', 10000),
+  // 软超时只让本次请求失败，worker 继续跑；只有超过这个时长才终结 worker。
+  hardKillMs: envNum('DANMU_SEARCH_HARD_KILL_MS', 90000),
   maxDying: 2,
   retryFirstMs: 1000,
   retryMaxMs: 30000,
@@ -73,6 +75,11 @@ let warmWorker = null;
 let warmCursor = 0;
 let warmStartAt = 0;
 let warmDone = false;
+let warmState = 'idle'; // idle | pending | running | done
+/** 进程启动后的冷窗口：OS 页缓存是空的，换一个词就是一次新的冷读，预算必须按首查给。 */
+let coldUntil = 0;
+/** 软超时后仍在 worker 里执行的请求：id -> entry（保留 hardKill 计时） */
+const abandoned = new Map();
 
 function getState() {
   return {
@@ -83,6 +90,8 @@ function getState() {
       : null,
     queued: queue.length,
     dying: dying.size,
+    warmState,
+    abandoned: abandoned.size,
     firstSearchDone,
     retryFails,
     lastReadyAt,
@@ -107,6 +116,7 @@ function startWarm() {
     const at = freshBoot ? 0 : Number(cfg.store && cfg.store.metaGet('search_warm_at'));
     if (at && Date.now() - at < 30 * 60 * 1000) {
       warmDone = true;
+      warmState = 'done';
       log('[检索] ntxt 预热跳过（30 分钟内已预热）');
       return;
     }
@@ -114,6 +124,7 @@ function startWarm() {
     /* ignore */
   }
   warmStartAt = Date.now();
+  warmState = 'pending';
   log(`[检索] ntxt 预热将在 ${Math.round(cfg.warmDelayMs / 1000)}s 后开始（后台，可被检索打断）`);
   warmSchedule(cfg.warmDelayMs);
 }
@@ -125,6 +136,7 @@ function warmTick() {
     warmSchedule(1000);
     return;
   }
+  warmState = 'running';
   const w = new Worker(WARM_FILE, {
     workerData: { dbPath: cfg.dbPath, fromId: warmCursor, limit: cfg.warmChunk },
   });
@@ -144,6 +156,7 @@ function warmTick() {
     warmCursor = msg.lastId || warmCursor;
     if (msg.n < cfg.warmChunk) {
       warmDone = true;
+      warmState = 'done';
       log(`[检索] ntxt 预热完成 ${Date.now() - warmStartAt}ms（到 id=${warmCursor}）`);
       try {
         if (cfg.store) cfg.store.metaSet('search_warm_at', String(Date.now()));
@@ -200,6 +213,13 @@ function finish(entry, result) {
   entry.resolve(result);
 }
 
+function clearAbandoned() {
+  for (const e of abandoned.values()) {
+    if (e.hardTimer) clearTimeout(e.hardTimer);
+  }
+  abandoned.clear();
+}
+
 function rejectQueue(code, message) {
   for (const entry of queue.splice(0)) finish(entry, err(code, message));
 }
@@ -221,12 +241,29 @@ function walInfo() {
 }
 
 function onWorkerTimeout(entry) {
+  // 软超时：只让本次请求失败，worker 继续把查询跑完。
+  // 换新 worker 会让缓存和页全部冷掉，下一次只会更慢（15s 螺旋）。
   const duration = Date.now() - entry.dispatchedAt;
   const { wal, ck } = walInfo();
   const what = entry.kind === 'export' ? `导出 ${entry.payload.kind}` : `q=${entry.payload.q || ''}`;
   if (inflight === entry) inflight = null;
   finish(entry, err('timeout', '检索超时'));
+  abandoned.set(entry.id, entry);
+  log(
+    `[检索] 请求超时 ${entry.timeoutMs}ms（${what}，执行 ${duration}ms），worker 保留继续跑；` +
+      `queued=${queue.length} workerState=${state} abandoned=${abandoned.size} wal=${wal}B checkpoint=${JSON.stringify(ck)}`
+  );
+  drain();
+}
 
+/** 硬超时：查询确实卡死（默认 90s）才终结 worker。 */
+function onHardTimeout(entry) {
+  if (!abandoned.has(entry.id) && inflight !== entry) return;
+  abandoned.delete(entry.id);
+  if (inflight === entry) {
+    inflight = null;
+    finish(entry, err('timeout', '检索超时'));
+  }
   const current = worker;
   worker = null;
   if (current) {
@@ -234,14 +271,8 @@ function onWorkerTimeout(entry) {
     current.terminate().catch(() => {});
   }
   state = 'starting';
-
-  log(
-    `[检索] 超时 ${entry.timeoutMs}ms（${what}，实际 ${duration}ms），worker 转入 dying；` +
-      `dying=${dying.size} wal=${wal}B checkpoint=${JSON.stringify(ck)}`
-  );
-
+  log(`[检索] 查询超过 ${entry.hardMs || cfg.hardKillMs}ms 未返回，终结 worker；dying=${dying.size}`);
   if (dying.size >= cfg.maxDying) {
-    // 僵尸已经到上限：不再新建，直接把排队请求判忙，等旧线程自然退出。
     rejectQueue('busy', '检索忙，请稍后重试');
     const waiters = readyWaiters;
     readyWaiters = [];
@@ -265,6 +296,7 @@ function onWorkerFailure(reason) {
     inflight = null;
     finish(entry, err('unavailable', '检索暂不可用'));
   }
+  clearAbandoned();
   const current = worker;
   worker = null;
   if (current) {
@@ -310,8 +342,25 @@ function onMessage(msg) {
 
   if (msg.id != null) {
     const entry = inflight;
-    if (!entry || entry.id !== msg.id) return; // 过期响应/已被超时清掉
+    if (!entry || entry.id !== msg.id) {
+      // 软超时后返回的结果：清掉 hardKill 计时，worker 继续服务。
+      const ab = abandoned.get(msg.id);
+      if (ab) {
+        if (ab.hardTimer) {
+          clearTimeout(ab.hardTimer);
+          ab.hardTimer = null;
+        }
+        abandoned.delete(msg.id);
+        log(`[检索] 超时请求已跑完 id=${msg.id}（worker 保持热）`);
+        drain();
+      }
+      return;
+    }
     inflight = null;
+    if (entry.hardTimer) {
+      clearTimeout(entry.hardTimer);
+      entry.hardTimer = null;
+    }
     if (msg.ok) {
       if (entry.kind === 'search' && !firstSearchDone) {
         firstSearchDone = true;
@@ -375,6 +424,12 @@ function dispatch(entry) {
   entry.dispatchedAt = Date.now();
   inflight = entry;
   entry.timeoutTimer = setTimeout(() => onWorkerTimeout(entry), entry.timeoutMs);
+  // 冷启动/预热未完成时，单次查询本来就可能跑几十秒（1.3GB 冷盘实测 26–49s）；
+  // 这段窗口的硬杀阈值必须跟首查预算对齐，否则 90s 一到又把 worker 杀掉，回到 503 螺旋。
+  const preWarm = warmState === 'pending' || warmState === 'running' || !firstSearchDone || Date.now() < coldUntil;
+  const hardMs = preWarm ? Math.max(cfg.hardKillMs, cfg.firstTimeoutMs) : cfg.hardKillMs;
+  entry.hardMs = hardMs;
+  entry.hardTimer = setTimeout(() => onHardTimeout(entry), hardMs);
   const msg =
     entry.kind === 'export'
       ? { id: entry.id, type: 'export', params: entry.payload }
@@ -432,17 +487,23 @@ function run(kind, payload, timeoutMs) {
       resolve(err('busy', '检索排队已满'));
       return;
     }
+    const cold =
+      warmState === 'pending' || warmState === 'running' || Date.now() < coldUntil;
+    const waitBudget = cold ? cfg.firstTimeoutMs : cfg.queueWaitMs;
+    entry.queuedAt = Date.now();
     entry.waitTimer = setTimeout(() => {
       dropFromQueue(entry);
       resolve(err('queueTimeout', '检索排队超时'));
-    }, cfg.queueWaitMs);
+    }, waitBudget);
     entry.waitTimer.unref?.();
     queue.push(entry);
   });
 }
 
 function search(payload) {
-  const budget = firstSearchDone ? cfg.timeoutMs : cfg.firstTimeoutMs;
+  // 预热没完成前给足预算并排队：这时查询要读全库，15s/30s 天然不够。
+  const warm = warmState === 'pending' || warmState === 'running' || !firstSearchDone || Date.now() < coldUntil;
+  const budget = warm ? cfg.firstTimeoutMs : cfg.timeoutMs;
   return run('search', payload, budget);
 }
 
@@ -470,6 +531,7 @@ function restart() {
     inflight = null;
     finish(entry, err('unavailable', '检索服务重启中'));
   }
+  clearAbandoned();
   const current = worker;
   worker = null;
   if (current) {
@@ -508,6 +570,7 @@ function stop() {
     inflight = null;
     finish(entry, err('unavailable', '检索已停止'));
   }
+  clearAbandoned();
   const current = worker;
   worker = null;
   if (current) current.terminate().catch(() => {});
@@ -517,6 +580,7 @@ function stop() {
 }
 
 function init(options = {}) {
+  coldUntil = Date.now() + 6 * 60 * 1000;
   cfg = {
     ...DEFAULTS,
     ...(Number.isFinite(options.timeoutMs) && options.timeoutMs > 0 ? { timeoutMs: options.timeoutMs } : {}),

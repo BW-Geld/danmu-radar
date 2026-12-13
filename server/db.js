@@ -17,7 +17,7 @@ const DB_PATH = process.env.DANMU_DB || path.join(DATA_DIR, 'danmaku.db');
 
 // 检索物化的命中上限：超过就回退到原 SQL，保证计数与分组永远是精确值。
 // 故意不暴露给调用方 —— 让调用方传 cap 会诱使有人按 limit 传小值，直接把快路径关掉。
-const SEARCH_HITS_CAP = Number(process.env.DANMU_SEARCH_HITS_CAP || 50000);
+const SEARCH_HITS_CAP = Number(process.env.DANMU_SEARCH_HITS_CAP || 120000);
 const SAMPLE_CACHE = new Map();
 const SAMPLE_TTL = 60 * 1000;
 const SAMPLE_MAX = 200;
@@ -3156,4 +3156,4 @@ class Store {
   }
 }
 
-module.exports = { Store, DB_PATH, DATA_DIR };
+module.exports = { Store, DB_PATH, DATA_DIR, SEARCH_HITS_CAP };

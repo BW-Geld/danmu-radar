@@ -54,7 +54,7 @@ parentPort.on('message', (msg) => {
       if (DBG) console.warn(`[检索+dbg] exec search q=${msg.payload && msg.payload.q}`);
       const result = analysis.search(store, {
         ...msg.payload,
-        log: (m) => console.warn(`[检索] ${m}`),
+        log: (m) => console.warn(String(m).startsWith('[检索]') ? m : `[检索] ${m}`),
       });
       if (DBG) console.warn(`[检索+dbg] done total=${result && result.total}`);
       parentPort.postMessage({ id: msg.id, ok: true, result });
