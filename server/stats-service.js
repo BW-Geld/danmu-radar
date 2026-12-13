@@ -71,7 +71,8 @@ class StatsService {
     } catch (err) {
       this.log(`[房间] 读取持久化汇总失败：${err.message}`);
     }
-    this.schedule(0);
+    // 启动瞬间先不回填：首轮 stats 会和回填/预热撞在一起（12-08 启动期 42s 冻结即此）。
+    this.schedule(60 * 1000);
     this.scheduleRooms(5000);
   }
 

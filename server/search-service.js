@@ -37,7 +37,8 @@ const DEFAULTS = {
   // 冷启动首查预算：第一次成功检索之前放宽，避免机器 I/O 争用把首查直接打成 503。
   // 冷盘上首次全表扫实测 206s；首查窗口给到 240s，成功一次后回到 15s。
   firstTimeoutMs: envNum('DANMU_SEARCH_FIRST_TIMEOUT_MS', 240000),
-  warmDelayMs: envNum('DANMU_SEARCH_WARM_DELAY_MS', 120000),
+  // 120s 太晚：重启后的首搜会整段落在冷盘上（实测 55.9s）。rooms 全表扫已删除，30s 起预热代价可控。
+  warmDelayMs: envNum('DANMU_SEARCH_WARM_DELAY_MS', 30000),
   warmChunk: envNum('DANMU_SEARCH_WARM_CHUNK', 20000),
   warmGapMs: envNum('DANMU_SEARCH_WARM_GAP_MS', 50),
   exportTimeoutMs: envNum('DANMU_EXPORT_TIMEOUT_MS', 120000),
