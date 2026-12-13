@@ -17,6 +17,9 @@ const { PH } = require('./phases');
 const MIN_INTERVAL_MS = 30 * 1000;
 const BIG_DB_BYTES = 500 * 1024 * 1024;
 const BIG_DB_INTERVAL_MS = 10 * 60 * 1000;
+// 1GB 以上再抬一档：merged 统计在 2.25M 行时要 20–34 秒，10 分钟一次会周期性占满磁盘。
+const HUGE_DB_BYTES = 1024 * 1024 * 1024;
+const HUGE_DB_INTERVAL_MS = 20 * 60 * 1000;
 const ROOMS_INTERVAL_MS = 5 * 60 * 1000;
 const PERSIST_EVERY_MS = 60 * 1000;
 const META_KEY = 'stats_snapshot';
@@ -49,7 +52,11 @@ class StatsService {
       const raw = store.metaGet(META_KEY);
       if (raw) {
         const saved = JSON.parse(raw);
-        if (saved && typeof saved.total === 'number') this.snapshot = { ...saved, persisted: true };
+        if (saved && saved.v === 1 && typeof saved.total === 'number') {
+          this.snapshot = { ...saved, persisted: true };
+        } else {
+          this.log('[统计] 持久化快照版本不匹配，丢弃重算');
+        }
       }
     } catch (err) {
       this.log(`[统计] 读取持久化快照失败：${err.message}`);
@@ -58,7 +65,8 @@ class StatsService {
       const rawRooms = store.metaGet(ROOMS_KEY);
       if (rawRooms) {
         const saved = JSON.parse(rawRooms);
-        if (Array.isArray(saved)) this.rooms = saved;
+        if (saved && saved.v === 1 && Array.isArray(saved.rows)) this.rooms = saved.rows;
+        else this.log('[房间] 持久化汇总版本不匹配，丢弃重算');
       }
     } catch (err) {
       this.log(`[房间] 读取持久化汇总失败：${err.message}`);
@@ -97,14 +105,19 @@ class StatsService {
   }
 
   nextDelay() {
-    const big = (this.snapshot && this.snapshot.dbBytes) > BIG_DB_BYTES;
-    let d = Math.max(big ? BIG_DB_INTERVAL_MS : MIN_INTERVAL_MS, Math.round(this.lastDur * 3));
+    const bytes = (this.snapshot && this.snapshot.dbBytes) || 0;
+    const floor = bytes > HUGE_DB_BYTES ? HUGE_DB_INTERVAL_MS : bytes > BIG_DB_BYTES ? BIG_DB_INTERVAL_MS : MIN_INTERVAL_MS;
+    let d = Math.max(floor, Math.round(this.lastDur * 3));
     if (this.lastDur > 60000) d = Math.max(d, Math.round(this.lastDur * 4));
     return d;
   }
 
   run() {
-    if (this.busy || !this.store) return;
+    // stats 与 rooms 都是全表扫描：串行排队，避免两张大扫重叠把磁盘占满。
+    if (this.busy || this.roomsBusy || !this.store) {
+      this.schedule(30 * 1000);
+      return;
+    }
     this.busy = true;
     const w = new Worker(path.join(__dirname, 'stats-worker.js'), {
       workerData: { dbPath: this.store.path, mode: this.mode },
@@ -123,9 +136,9 @@ class StatsService {
         this.snapshot = { ...msg.stats, at: Date.now(), durMs: Math.round(msg.stats.durMs) };
         this.lastDur = msg.stats.durMs;
         this.persist();
-        if (first || msg.stats.durMs > 3000) {
-          this.log(`[统计] 快照 total=${this.snapshot.total} users=${this.snapshot.users} dur=${this.snapshot.durMs}ms impl=${this.snapshot.impl}`);
-        }
+        this.log(
+          `[统计] 快照 total=${this.snapshot.total} users=${this.snapshot.users} dur=${this.snapshot.durMs}ms impl=${this.snapshot.impl} at=${new Date().toISOString()}`
+        );
       } else {
         this.log(`[统计] worker 失败：${(msg && msg.error) || 'unknown'}`);
       }
@@ -140,7 +153,10 @@ class StatsService {
   }
 
   runRooms() {
-    if (this.roomsBusy || !this.store) return;
+    if (this.roomsBusy || this.busy || !this.store) {
+      this.scheduleRooms(30 * 1000);
+      return;
+    }
     this.roomsBusy = true;
     const w = new Worker(path.join(__dirname, 'rooms-worker.js'), {
       workerData: { dbPath: this.store.path },
@@ -158,7 +174,7 @@ class StatsService {
         this.rooms = msg.rooms;
         this.roomsAt = Date.now();
         try {
-          this.store.metaSet(ROOMS_KEY, JSON.stringify(this.rooms));
+          this.store.metaSet(ROOMS_KEY, JSON.stringify({ v: 1, rows: this.rooms }));
         } catch (err) {
           this.log(`[房间] 汇总落盘失败：${err.message}`);
         }
@@ -183,7 +199,7 @@ class StatsService {
     this.lastPersist = now;
     try {
       phase(PH.META_WRITE_BEGIN);
-      this.store.metaSet(META_KEY, JSON.stringify(this.snapshot));
+      this.store.metaSet(META_KEY, JSON.stringify({ ...this.snapshot, v: 1 }));
       phase(PH.META_WRITE_END);
     } catch (err) {
       this.log(`[统计] 快照落盘失败：${err.message}`);

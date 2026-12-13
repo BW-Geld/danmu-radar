@@ -555,10 +555,10 @@ class Store {
   }
 
   listRooms() {
-    return this.stmt(
-      `SELECT r.*, (SELECT COUNT(*) FROM messages m WHERE m.rid = r.rid) AS stored
-       FROM rooms r ORDER BY r.added_at ASC`
-    ).all();
+    // 这里原来带一个 `(SELECT COUNT(*) FROM messages WHERE rid = r.rid) AS stored`：
+    // 每次调用都把全表计数重算一遍，而 index.js 随后会用 rooms_snapshot 覆盖 stored，
+    // 算出来的值从未被用过。2.27M 行时热页 176ms，冷页/统计扫描时秒级。
+    return this.stmt('SELECT * FROM rooms ORDER BY added_at ASC').all();
   }
 
   getRoom(rid) {

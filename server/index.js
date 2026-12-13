@@ -997,11 +997,18 @@ async function handleApi(req, res, url) {
     // stats() 已经算过 first/last/total；coverage 再扫一遍全表等于让缓存白做。
     const s = statsService.get();
     phase(PH.COVERAGE_BEGIN);
+    const tCov = process.hrtime.bigint();
     const coverage = store.coverage({ known: s });
+    const covMs = Number(process.hrtime.bigint() - tCov) / 1e6;
     phase(PH.COVERAGE_END);
     phase(PH.ROOMS_BEGIN);
+    const tRooms = process.hrtime.bigint();
     const rooms = roomListFull();
+    const roomsMs = Number(process.hrtime.bigint() - tRooms) / 1e6;
     phase(PH.ROOMS_END);
+    if (covMs > 5 || roomsMs > 5) {
+      console.log(`[统计] /api/stats coverage=${covMs.toFixed(1)}ms rooms=${roomsMs.toFixed(1)}ms`);
+    }
     return json(res, 200, {
       ok: true,
       ...s,
