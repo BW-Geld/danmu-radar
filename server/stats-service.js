@@ -1,4 +1,4 @@
-﻿'use strict';
+'use strict';
 
 /**
  * 统计快照服务：主线程只读内存快照，实际聚合放在独立 worker。
@@ -79,6 +79,11 @@ class StatsService {
   /** 主线程唯一入口：只读快照，绝不触发计算。 */
   get() {
     return this.snapshot ? { ...this.snapshot } : { ...EMPTY };
+  }
+
+  /** 维护是否在跑（checkpoint 避让大扫描）。 */
+  isBusy() {
+    return !!(this.busy || this.roomsBusy);
   }
 
   /** 房间汇总缓存；没有就返回 null，调用方不得回退到同步查询。 */

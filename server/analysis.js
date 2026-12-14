@@ -4,6 +4,7 @@
 
 const { normalize, keyOf, phraseTokens, segmentsOf, entropy, stem } = require('./text');
 const lexicon = require('./lexicon');
+const fts = require('./fts');
 const { SEARCH_HITS_CAP } = require('./db');
 const COPY = require('../shared/copy');
 const T = COPY.EVIDENCE;
@@ -216,6 +217,18 @@ function search(store, opts = {}) {
   const to = opts.to ? Number(opts.to) : null;
   const useSynonym = opts.synonym !== false;
   const useCooccur = opts.cooccur !== false;
+  // S4：默认走索引；只有显式 DANMU_FTS=0 才回退旧 instr（对拍/应急）。
+  // 索引未就绪或 query 切不出 bigram（标点/emoji/单字）时仍自动回退。
+  const ftsPhrase =
+    process.env.DANMU_FTS !== '0' && store._ftsReady && fts.hasToken(exact)
+      ? fts.phrase(exact)
+      : '';
+  const useFts = !!ftsPhrase;
+  const ph = (name, started) => {
+    const ms = Date.now() - started;
+    if (ms >= 20 && opts.log) opts.log(`[检索] ${name} ${ms}ms`);
+    return ms;
+  };
 
   const cacheKey = [
     store.path || '',
@@ -228,6 +241,7 @@ function search(store, opts = {}) {
     useSynonym ? 1 : 0,
     useCooccur ? 1 : 0,
     JSON.stringify(opts.lexiconExtra || null),
+    useFts ? 'fts' : 'instr',
   ].join('|');
   const cached = SEARCH_CACHE.get(cacheKey);
   if (cached && Date.now() - cached.at < SEARCH_CACHE_TTL) {
@@ -240,9 +254,17 @@ function search(store, opts = {}) {
   const terms = [exact, ...syn.map((s) => s.norm)];
   const rowsLimit = Math.min(Math.max(limit * 2, 400), 1200);
   // 物化是检索的主成本（实测暖 2.4s、冷更久），单独记一行，出问题能看出是它还是别段。
-  const buildHitsTimed = (ts) => {
+  const buildHitsTimed = (ts, opts2 = {}) => {
     const t = process.hrtime.bigint();
-    const built = store.buildHits(ts, { rid, from, to });
+    // 精确/同义/共现全部拼成一条 FTS OR 表达式；任何一个词 tokenless 就整条回退 instr。
+    const match = useFts ? fts.matchExpr(ts) : '';
+    const built = store.buildHits(ts, {
+      rid,
+      from,
+      to,
+      ftsMatch: match || null,
+      append: !!opts2.append,
+    });
     const ms = Number(process.hrtime.bigint() - t) / 1e6;
     if (opts.log) opts.log(`[检索] buildHits ${ms.toFixed(0)}ms n=${built.n} terms=${ts.length}`);
     return built;
@@ -256,14 +278,23 @@ function search(store, opts = {}) {
   // 用最近 5 万条估密度（50k 里 <=150 次命中 ≈ 全库 <=0.3%），估不准时退回原路径更安全。
   const V2_MAX_SAMPLE = 12;
   let sampleHits = Infinity;
+  if (!useFts) {
+    try {
+      sampleHits = store.countSample([exact, ...syn.map((s) => s.norm)], { n: 4000 });
+    } catch { /* 估算失败就按高频处理 */ }
+  }
   try {
-    sampleHits = store.countSample([exact, ...syn.map((s) => s.norm)], { n: 4000 });
-  } catch { /* 估算失败就按高频处理 */ }
-  try {
-    const built1 = sampleHits <= V2_MAX_SAMPLE ? buildHitsTimed([exact, ...syn.map((s) => s.norm)]) : null;
+    // FTS 路径不看密度：高频词恰恰是旧路径最慢的场景（为本场 76,218），
+    // 只要没超过 cap 就物化；超了 built1.truncated 会让下面回退原 SQL。
+    const built1 =
+      useFts || sampleHits <= V2_MAX_SAMPLE
+        ? buildHitsTimed([exact, ...syn.map((s) => s.norm)])
+        : null;
     built1N = built1 ? built1.n : 0;
     if (built1 && !built1.truncated) {
+      const tRows = Date.now();
       rows = store.searchHits({ limit: rowsLimit, offset });
+      ph('searchHits1', tRows);
       v2 = true;
     }
   } catch (err) {
@@ -271,7 +302,9 @@ function search(store, opts = {}) {
     store.dropHits();
   }
   if (!v2) {
+    const tRows = Date.now();
     rows = store.searchMessages(terms, { rid, from, to, limit: rowsLimit, offset });
+    ph('searchMessages', tRows);
   }
 
   const seen = new Set();
@@ -289,7 +322,9 @@ function search(store, opts = {}) {
   let degraded = false;
   if (useCooccur && out.length >= 5) {
     try {
+      const tMine = Date.now();
       const mined = mineCooccurrence(store, out, terms, opts.log);
+      ph('mineCooccurrence', tMine);
       cooccur = mined.terms;
       if (!cooccur.length && mined.skipped) {
         cooccurNote =
@@ -330,39 +365,54 @@ function search(store, opts = {}) {
   if (v2 && !cooccur.length) {
     hits = true; // hits1 的 WHERE 恰好就是 exact+同义，直接复用
   } else {
-    try {
-      let built = buildHitsTimed(allTerms);
-      if (built.truncated) {
-        opts.log && opts.log(`[检索] 命中超过上限，尝试剔除高频共现词：${raw}`);
-        // 两轮：第一轮剔掉所有 > COOC_MAX_HITS 的，第二轮再剔剩下最大的一个。
-        for (let pass = 0; pass < 2 && !hits && coocTerms.length; pass++) {
-          const detail = store.countTerms(coocTerms, { rid, from, to });
-          const sorted = detail.slice().sort((a, b) => b.n - a.n);
-          const drop = pass === 0 ? sorted.filter((d) => d.n > COOC_MAX_HITS) : sorted.slice(0, 1);
-          if (!drop.length) break;
-          const dropSet = new Set(drop.map((d) => d.term));
-          for (const d of drop) dropped.push(d);
-          coocTerms = coocTerms.filter((term) => !dropSet.has(term));
-          const kept = new Set(coocTerms);
-          cooccur = cooccur.filter((c) => kept.has(c.term));
-          allTerms = [exact, ...synTerms, ...coocTerms];
-          built = buildHitsTimed(allTerms);
-          if (!built.truncated) hits = true;
-        }
-      } else {
-        hits = true;
-      }
-      if (!hits) {
-        opts.log && opts.log(`[检索] 剔除后仍超过上限，回退精确路径：${raw}`);
-      } else if (dropped.length) {
+    // v2：共现词只增量并进 hits1，避免把 76k 条精确/同义命中重新物化一遍。
+    if (v2 && cooccur.length) {
+      try {
+        const appended = buildHitsTimed(coocTerms, { append: true });
         opts.log &&
           opts.log(
-            `[检索] 剔除高频强相关词 ${dropped.length} 个：${dropped.map((d) => `${d.term}(${d.n})`).join(', ')}`
+            `[检索] append 新增=${appended.n - built1N} 总=${appended.n} truncated=${appended.truncated}`
           );
-        if (!cooccurNote) cooccurNote = fill(COPY.SEARCH.cooccurDropped, { n: dropped.length });
+        if (!appended.truncated) hits = true;
+      } catch (err) {
+        opts.log && opts.log(`[检索] 共现增量物化失败，回退全量：${err.message}`);
       }
-    } catch (err) {
-      opts.log && opts.log(`[检索] 命中物化失败，回退精确路径：${err.message}`);
+    }
+    if (!hits) {
+      try {
+        let built = buildHitsTimed(allTerms);
+        if (built.truncated) {
+          opts.log && opts.log(`[检索] 命中超过上限，尝试剔除高频共现词：${raw}`);
+          // 两轮：第一轮剔掉所有 > COOC_MAX_HITS 的，第二轮再剔剩下最大的一个。
+          for (let pass = 0; pass < 2 && !hits && coocTerms.length; pass++) {
+            const detail = store.countTerms(coocTerms, { rid, from, to });
+            const sorted = detail.slice().sort((a, b) => b.n - a.n);
+            const drop = pass === 0 ? sorted.filter((d) => d.n > COOC_MAX_HITS) : sorted.slice(0, 1);
+            if (!drop.length) break;
+            const dropSet = new Set(drop.map((d) => d.term));
+            for (const d of drop) dropped.push(d);
+            coocTerms = coocTerms.filter((term) => !dropSet.has(term));
+            const kept = new Set(coocTerms);
+            cooccur = cooccur.filter((c) => kept.has(c.term));
+            allTerms = [exact, ...synTerms, ...coocTerms];
+            built = buildHitsTimed(allTerms);
+            if (!built.truncated) hits = true;
+          }
+        } else {
+          hits = true;
+        }
+        if (!hits) {
+          opts.log && opts.log(`[检索] 剔除后仍超过上限，回退精确路径：${raw}`);
+        } else if (dropped.length) {
+          opts.log &&
+            opts.log(
+              `[检索] 剔除高频强相关词 ${dropped.length} 个：${dropped.map((d) => `${d.term}(${d.n})`).join(', ')}`
+            );
+          if (!cooccurNote) cooccurNote = fill(COPY.SEARCH.cooccurDropped, { n: dropped.length });
+        }
+      } catch (err) {
+        opts.log && opts.log(`[检索] 命中物化失败，回退精确路径：${err.message}`);
+      }
     }
   }
 
@@ -384,9 +434,11 @@ function search(store, opts = {}) {
   if (cooccur.length) {
     // 剔除掉的高频词不再参与第二段：否则页面会出现计数里没有的「强相关」行
     // （例：相关=3，却显示 48 条 niko/没事 的行）。
+    const tExtra = Date.now();
     const extra = hits
       ? store.searchHits({ limit: Math.min(limit, 600), offset: 0 })
       : store.searchMessages(coocTerms, { rid, from, to, limit: Math.min(limit, 600) });
+    ph('searchHits2', tExtra);
     for (const r of extra) {
       if (seen.has(r.id)) continue;
       const ntxt = keyOf(r.txt);
@@ -406,6 +458,7 @@ function search(store, opts = {}) {
   let counts;
   let groups;
   try {
+    const tCounts = Date.now();
     counts = store.countSearchTerms({
       exact,
       synonyms: synTerms,
@@ -415,7 +468,9 @@ function search(store, opts = {}) {
       to,
       hits,
     });
+    ph('countSearchTerms', tCounts);
 
+    const tGroups = Date.now();
     groups = store
       .groupByTerms(allTerms, { rid, from, to, limit: Math.min(limit, 200), hits })
       .map((g) => {
@@ -430,6 +485,7 @@ function search(store, opts = {}) {
           ? { ...g, reason: `强相关：${hit}`, reasonType: 'cooccur' }
           : { ...g, reason: '精确命中', reasonType: 'exact' };
       });
+    ph('groupByTerms', tGroups);
   } finally {
     // 临时表必须清：同一连接上残留会让下一次检索读到上一次的命中。
     store.dropHits();

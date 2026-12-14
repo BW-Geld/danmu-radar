@@ -16,6 +16,8 @@ const { normalize } = require('./text');
 const analysis = require('./analysis');
 const searchService = require('./search-service');
 const statsService = require('./stats-service');
+const ckptService = require('./ckpt-service');
+const ftsService = require('./fts-service');
 const floodService = require('./flood-service');
 const lexicon = require('./lexicon');
 const vod = require('./vod');
@@ -75,6 +77,23 @@ const watchdog = startWatchdog(path.join(startupGuard.dataDir(), 'freeze.log'), 
 timing.logParent();
 timing.mark('before-store');
 const store = new Store();
+
+/** 正常退出标记：外部看门狗据此暂停自动拉起，避免「用户关了又自己开」。 */
+const stoppedFlagPath = () => path.join(path.dirname(store.path), 'stopped.flag');
+function markStopped(reason) {
+  try {
+    fs.writeFileSync(stoppedFlagPath(), `${new Date().toISOString()} ${reason}\n`, 'utf8');
+  } catch {
+    /* 磁盘不可写时不影响退出 */
+  }
+}
+function clearStoppedFlag() {
+  try {
+    fs.unlinkSync(stoppedFlagPath());
+  } catch {
+    /* 本来就不存在 */
+  }
+}
 store.open();
 timing.mark('store-open');
 
@@ -385,9 +404,9 @@ function autoFloods() {
 setTimeout(() => {
   backfillDerived()
     .catch((err) => console.warn(`[维护] 回填失败：${err.message}`))
-    .then(() => autoFloods());
+    .then(() => setTimeout(() => autoFloods(), 3 * 60 * 1000).unref());
 }, 20 * 1000).unref();
-setInterval(autoFloods, 60 * 1000).unref();
+setInterval(autoFloods, 5 * 60 * 1000).unref();
 
 // 看点：斗鱼只给「最近一场」，所以后台定期给在播房间存一次快照；
 // 新 hl_id 入库时通过 SSE 通知前端；连续两次观察到非在播才补拉 final。
@@ -2744,6 +2763,8 @@ function openBrowser(opts = {}) {
 
 server.listen(PORT, HOST, async () => {
   timing.mark('listen');
+  // 端口已经能用了，说明这次是正常启动：清掉上次的「用户主动退出」标记。
+  clearStoppedFlag();
 
   // 检索流水线搬到 worker；这里不 await：端口先能用，worker 就绪前的检索请求由
   // search-service 排队，超时/不可用返回 503，不阻塞启动。
@@ -2763,6 +2784,30 @@ server.listen(PORT, HOST, async () => {
   timing.mark('search-service-init');
   statsService.init({ store, log: (m) => console.warn(m) });
   timing.mark('stats-service-init');
+  // 后台续建 FTS（默认开，DANMU_FTS_BUILD=0 跳过）；不 await，构建期间检索继续走旧路径。
+  ftsService.start(store, { log: (m) => console.warn(m) });
+  // 周期性 WAL 回收：建索引/导入/清理会留下几百 MB WAL，靠 close 时一次 TRUNCATE 不够。
+  const walTimer = setInterval(() => {
+    if (maintenanceBusy || floodBusy || statsService.isBusy() || ckptService.isBusy()) return;
+    ckptService
+      .run({ dbPath: store.path })
+      .then((out) => {
+        if (!out || out.ok === false) {
+          console.warn(`[维护] wal checkpoint 失败：${(out && out.error) || 'unknown'}`);
+          return;
+        }
+        const r = out.result || {};
+        const ms = Math.round(out.ms || 0);
+        if (r.log > 0 || ms >= 500) {
+          console.log(
+            `[维护] wal checkpoint ${ms}ms busy=${r.busy} log=${r.log} checkpointed=${r.checkpointed}`
+          );
+        }
+        if (ms > 2000) console.warn(`[维护] wal checkpoint 偏慢 ${ms}ms（worker）`);
+      })
+      .catch((err) => console.warn(`[维护] wal checkpoint 失败：${err.message}`));
+  }, 10 * 1000);
+  walTimer.unref?.();
   console.log('');
   console.log('  弹幕雷达 · 斗鱼弹幕统计工具');
   console.log(`  ▶ http://${HOST}:${PORT}`);
@@ -2886,6 +2931,8 @@ function uiMonitor() {
 function shutdown(sig) {
   if (closing) return;
   closing = true;
+  // 用户主动退出（托盘/界面/信号）落标记，看门狗看到后暂停 10 分钟再接管。
+  markStopped(sig);
   console.log(`\n[退出] 收到 ${sig}，正在落盘…`);
   try {
     stopTray();
@@ -2902,6 +2949,7 @@ function shutdown(sig) {
     try {
       statsService.persist(true);
       statsService.stop();
+      ftsService.stop();
       store.close();
     } catch {
       /* ignore */

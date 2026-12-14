@@ -430,10 +430,11 @@ function dispatch(entry) {
   const hardMs = preWarm ? Math.max(cfg.hardKillMs, cfg.firstTimeoutMs) : cfg.hardKillMs;
   entry.hardMs = hardMs;
   entry.hardTimer = setTimeout(() => onHardTimeout(entry), hardMs);
+  const ftsReady = !!(cfg.store && cfg.store._ftsReady);
   const msg =
     entry.kind === 'export'
-      ? { id: entry.id, type: 'export', params: entry.payload }
-      : { id: entry.id, type: 'search', payload: entry.payload };
+      ? { id: entry.id, type: 'export', params: entry.payload, ftsReady }
+      : { id: entry.id, type: 'search', payload: entry.payload, ftsReady };
   try {
     worker.postMessage(msg);
   } catch (e) {

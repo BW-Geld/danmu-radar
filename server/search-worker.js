@@ -33,6 +33,8 @@ if (DBG) {
 
 parentPort.on('message', (msg) => {
   if (!msg || typeof msg !== 'object') return;
+  // worker 是独立 Store，主线程的 _ftsReady 不会自动传过来；每次派发带上。
+  if (typeof msg.ftsReady === 'boolean') store._ftsReady = msg.ftsReady;
   if (DBG) console.warn(`[检索+dbg] got ${msg.type} id=${msg.id}`);
 
   if (msg.type === 'search') {

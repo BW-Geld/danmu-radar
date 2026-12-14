@@ -11,6 +11,7 @@ const { normalize, stem, keyOf, stemOf, stripMention, stripAffixes, setAffixes, 
 const { classify } = require('./topics');
 const { phase } = require('./watchdog');
 const { PH } = require('./phases');
+const fts = require('./fts');
 
 const DATA_DIR = path.join(__dirname, '..', 'data');
 const DB_PATH = process.env.DANMU_DB || path.join(DATA_DIR, 'danmaku.db');
@@ -47,6 +48,7 @@ PRAGMA journal_mode = WAL;
 PRAGMA synchronous = NORMAL;
 PRAGMA busy_timeout = 5000;
 PRAGMA temp_store = MEMORY;
+PRAGMA journal_size_limit = 67108864;
 
 
 CREATE TABLE IF NOT EXISTS rooms (
@@ -216,9 +218,11 @@ function open(dbPath = DB_PATH, { readOnly = false } = {}) {
     // busy_timeout 仍然要给：主线程在做库包导入、按日期清理时会持有写事务。
     db.exec('PRAGMA busy_timeout = 5000;');
     db.exec('PRAGMA temp_store = MEMORY;');
-    // worker 有独立页缓存，压小一点，避免和一个 850MB 的库叠两份常驻内存。
-    db.exec('PRAGMA cache_size = -8000;');
-    db.exec('PRAGMA mmap_size = 0;');
+    // worker 有独立页缓存；默认 8MB，实测 2.4M 行库里 76k 随机回表偏小，可用环境变量调大。
+    const cacheMb = Math.max(1, Number(process.env.DANMU_SEARCH_CACHE_MB) || 8);
+    db.exec(`PRAGMA cache_size = -${Math.round(cacheMb * 1024)};`);
+    const mmapMb = Math.max(0, Number(process.env.DANMU_SEARCH_MMAP_MB) || 0);
+    db.exec(`PRAGMA mmap_size = ${Math.round(mmapMb * 1024 * 1024)};`);
     // groupByTerms 的 disp 依赖前后缀表：只读打开也要加载，否则首屏文本会和主进程不一致。
     try {
       loadAffixes(db);
@@ -271,6 +275,10 @@ function open(dbPath = DB_PATH, { readOnly = false } = {}) {
   migrateTopicV2(db);
   migrateFollowSpecial(db);
   loadAffixes(db);
+
+  // contentless_delete 的 automerge/deletemerge 持久在 fts_bg_config：
+  // prune 崩溃 / 断电可能把它留在 0，之后所有写入都不合并，索引会慢慢退化。
+  fts.repairConfig(db);
 
   db.exec('PRAGMA optimize');
   return db;
@@ -478,6 +486,12 @@ class Store {
     const err = new Error('数据库文件不见了：' + this.path);
     err.code = 'DB_FILE_GONE';
     throw err;
+  }
+
+  /** 周期性 WAL 回收：PASSIVE 不阻塞读写；busy=1 时下次再试。 */
+  checkpoint() {
+    if (this.readOnly) return null;
+    return this.db.prepare('PRAGMA wal_checkpoint(PASSIVE)').get();
   }
 
   close() {
@@ -1333,36 +1347,97 @@ class Store {
    * 命中超过 SEARCH_HITS_CAP 时**不截断数据**，而是返回 truncated 让调用方回退到原 SQL：
    * 「50000+ / 样本」这类降级会静默改变计数和分组，检索结果宁可慢也不能变。
    */
-  buildHits(terms, { rid, from, to, cap = SEARCH_HITS_CAP } = {}) {
+  buildHits(terms, { rid, from, to, cap = SEARCH_HITS_CAP, ftsMatch = null, append = false } = {}) {
     const list = (terms || []).map(String).filter((t) => t);
+    const cols =
+      'id, rid, room_name, uid, nn, txt, ntxt, stem, cst, level, bnn, bl, brid, kind, source';
+    if (append) {
+      // 把第二路（共现）直接并进已有的 hits1，避免把 76k 精确/同义行重新物化一遍。
+      // 用 id NOT IN + 索引去重：同一条弹幕可能同时命中精确词和共现词，不能计数两次。
+      this.db.exec('CREATE INDEX IF NOT EXISTS temp.idx_hits_id ON hits(id)');
+      const cond = [];
+      const bind = [];
+      if (ftsMatch && list.length) {
+        cond.push('id IN (SELECT rowid FROM fts_bg WHERE fts_bg MATCH ?)');
+        bind.push(String(ftsMatch));
+      } else {
+        cond.push(list.length ? `(${list.map(() => 'instr(ntxt, ?) > 0').join(' OR ')})` : '0');
+        for (const t of list) bind.push(t);
+      }
+      if (rid) {
+        cond.push('rid = ?');
+        bind.push(Number(rid));
+      }
+      if (from) {
+        cond.push('cst >= ?');
+        bind.push(Number(from));
+      }
+      if (to) {
+        cond.push('cst <= ?');
+        bind.push(Number(to));
+      }
+      cond.push('id NOT IN (SELECT id FROM hits)');
+      const sql = `INSERT INTO hits (${cols})
+        SELECT ${cols} FROM messages WHERE ${cond.join(' AND ')} LIMIT ${Number(cap) + 1}`;
+      this.db.prepare(sql).run(...bind);
+      // searchHits 的 ORDER BY cst DESC, id DESC LIMIT 需要这条索引，否则每次都全量排序。
+      const n = Number(this.db.prepare('SELECT COUNT(*) AS c FROM hits').get().c) || 0;
+      return { truncated: n > Number(cap), n };
+    }
     this.dropHits();
     const args = [...list];
     // 词表为空也建一张空表：调用方随后会以 hits:true 查计数/分组，
     // 表不存在会直接报 "no such table"，比返回 0 条更糟。
-    const where = list.length ? [`(${list.map(() => 'instr(ntxt, ?) > 0').join(' OR ')})`] : ['0'];
-    if (rid) {
-      where.push('rid = ?');
-      args.push(Number(rid));
+    // ftsMatch：所有词（精确/同义/共现）拼成一条 FTS5 OR 表达式，一次拿并集；
+    // 拿到候选后再在 temp.hits 上跑原来的 instr 互斥判断。
+    // 注意不能用 instr 的 OR 分支混进同一条 SQL：EXPLAIN 会退化成 SCAN messages。
+    if (ftsMatch && list.length) {
+      const cols =
+        'id, rid, room_name, uid, nn, txt, ntxt, stem, cst, level, bnn, bl, brid, kind, source';
+      const cond = ['id IN (SELECT rowid FROM fts_bg WHERE fts_bg MATCH ?)'];
+      const bind = [String(ftsMatch)];
+      if (rid) {
+        cond.push('rid = ?');
+        bind.push(Number(rid));
+      }
+      if (from) {
+        cond.push('cst >= ?');
+        bind.push(Number(from));
+      }
+      if (to) {
+        cond.push('cst <= ?');
+        bind.push(Number(to));
+      }
+      const sql = `CREATE TEMP TABLE hits AS
+        SELECT ${cols}
+        FROM messages WHERE ${cond.join(' AND ')} LIMIT ${Number(cap) + 1}`;
+      this.db.prepare(sql).run(...bind);
+    } else {
+      const where = list.length ? [`(${list.map(() => 'instr(ntxt, ?) > 0').join(' OR ')})`] : ['0'];
+      if (rid) {
+        where.push('rid = ?');
+        args.push(Number(rid));
+      }
+      if (from) {
+        where.push('cst >= ?');
+        args.push(Number(from));
+      }
+      if (to) {
+        where.push('cst <= ?');
+        args.push(Number(to));
+      }
+      // 列要覆盖 searchMessages / countSearchTerms / groupByTerms 读取的全部字段：
+      // brid 只被 searchMessages 用、stem 只被 groupByTerms 用，漏一个就是静默少字段。
+      // 这里**不加** kind='chat'，与 searchMessages、countSearchTerms 保持一致；
+      // 分组只要聊天弹幕，由 groupByTerms 在临时表上再筛。
+      this.db
+        .prepare(
+          `CREATE TEMP TABLE hits AS
+           SELECT id, rid, room_name, uid, nn, txt, ntxt, stem, cst, level, bnn, bl, brid, kind, source
+           FROM messages WHERE ${where.join(' AND ')} LIMIT ${Number(cap) + 1}`
+        )
+        .run(...args);
     }
-    if (from) {
-      where.push('cst >= ?');
-      args.push(Number(from));
-    }
-    if (to) {
-      where.push('cst <= ?');
-      args.push(Number(to));
-    }
-    // 列要覆盖 searchMessages / countSearchTerms / groupByTerms 读取的全部字段：
-    // brid 只被 searchMessages 用、stem 只被 groupByTerms 用，漏一个就是静默少字段。
-    // 这里**不加** kind='chat'，与 searchMessages、countSearchTerms 保持一致；
-    // 分组只要聊天弹幕，由 groupByTerms 在临时表上再筛。
-    this.db
-      .prepare(
-        `CREATE TEMP TABLE hits AS
-         SELECT id, rid, room_name, uid, nn, txt, ntxt, stem, cst, level, bnn, bl, brid, kind, source
-         FROM messages WHERE ${where.join(' AND ')} LIMIT ${Number(cap) + 1}`
-      )
-      .run(...args);
     const n = Number(this.db.prepare('SELECT COUNT(*) AS c FROM hits').get().c) || 0;
     return { truncated: n > Number(cap), n };
   }
@@ -1474,54 +1549,57 @@ class Store {
       }
     }
     // 组 = 房间 + 说法。同一句话在两个房间刷，分别成行，统计不混。
-    const groups = this.db
+    // 一次窄扫描 + JS 归并：只搬 rid/g/uid/cst/id/len，最后按 id 回取最多 80 行。
+    const rows = this.db
       .prepare(
-        `SELECT rid, COALESCE(NULLIF(stem, ''), txt) AS g, COUNT(*) AS n, COUNT(DISTINCT uid) AS u,
-                MIN(cst) AS f, MAX(cst) AS l
-         FROM ${source} WHERE ${where.join(' AND ')}
-         GROUP BY rid, g ORDER BY n DESC, l DESC LIMIT ?`
+        `SELECT rid, COALESCE(NULLIF(stem, ''), txt) AS g, uid, cst, id, LENGTH(txt) AS len
+         FROM ${source} WHERE ${where.join(' AND ')}`
       )
-      .all(...args, Math.min(Number(limit) || 40, 200));
-
-    // 样本与归属分开：
-    // - 样本（列表正文/「样本取自」）仍取每组最长的那一版；
-    // - 归属（左侧「本房间最早」）取组内 cst 最小的一行。
-    // 两个窗口函数在同一个扫描里各取一条，避免为「最早」再扫一遍全表。
-    const samples = new Map();
-    const firsts = new Map();
-    if (groups.length) {
-      const rows = this.db
-        .prepare(
-          `SELECT * FROM (
-             SELECT rid, COALESCE(NULLIF(stem, ''), txt) AS g, id, room_name, uid, nn, txt, cst,
-                    level, bnn, bl, source,
-                    ROW_NUMBER() OVER (
-                      PARTITION BY rid, COALESCE(NULLIF(stem, ''), txt)
-                      ORDER BY LENGTH(txt) DESC, cst DESC
-                    ) AS rn_sample,
-                    ROW_NUMBER() OVER (
-                      PARTITION BY rid, COALESCE(NULLIF(stem, ''), txt)
-                      ORDER BY cst ASC, id ASC
-                    ) AS rn_first
-             FROM ${source} WHERE ${where.join(' AND ')}
-           ) WHERE rn_sample = 1 OR rn_first = 1`
-        )
-        .all(...args);
-      for (const r of rows) {
-        const k = `${r.rid}\u0000${r.g}`;
-        if (Number(r.rn_sample) === 1) samples.set(k, r);
-        if (Number(r.rn_first) === 1) firsts.set(k, r);
+      .all(...args);
+    const acc = new Map();
+    for (const r of rows) {
+      const k = `${r.rid}\u0000${r.g}`;
+      let a = acc.get(k);
+      if (!a) {
+        a = { rid: r.rid, g: r.g, n: 0, users: new Set(), f: r.cst, l: r.cst,
+              sampleId: r.id, sampleLen: -1, sampleCst: r.cst, firstId: r.id, firstCst: r.cst };
+        acc.set(k, a);
+      }
+      a.n++;
+      if (r.uid != null) a.users.add(r.uid);
+      if (Number(r.cst) < Number(a.f)) a.f = r.cst;
+      if (Number(r.cst) > Number(a.l)) a.l = r.cst;
+      if (Number(r.cst) < Number(a.firstCst) ||
+          (Number(r.cst) === Number(a.firstCst) && Number(r.id) < Number(a.firstId))) {
+        a.firstId = r.id;
+        a.firstCst = r.cst;
+      }
+      if (Number(r.len) > Number(a.sampleLen) ||
+          (Number(r.len) === Number(a.sampleLen) && Number(r.cst) > Number(a.sampleCst))) {
+        a.sampleId = r.id;
+        a.sampleLen = r.len;
+        a.sampleCst = r.cst;
       }
     }
-
-    return groups.map((g) => {
-      const k = `${g.rid}\u0000${g.g}`;
-      const sample = samples.get(k) || { txt: g.g, cst: g.f, rid: g.rid };
-      const first = firsts.get(k) || sample;
+    const top = [...acc.values()]
+      .sort((x, y) => y.n - x.n || Number(y.l) - Number(x.l))
+      .slice(0, Math.min(Number(limit) || 40, 200));
+    const ids = [...new Set(top.flatMap((a) => [a.sampleId, a.firstId]))];
+    const detail = new Map();
+    if (ids.length) {
+      const marks = ids.map(() => '?').join(',');
+      const rs = this.db
+        .prepare(`SELECT id, room_name, uid, nn, txt, cst, level, bnn, bl, source FROM ${source} WHERE id IN (${marks})`)
+        .all(...ids);
+      for (const r of rs) detail.set(String(r.id), r);
+    }
+    return top.map((g) => {
+      const sample = detail.get(String(g.sampleId)) || { txt: g.g, cst: g.f, rid: g.rid };
+      const first = detail.get(String(g.firstId)) || sample;
       return {
         stem: g.g,
         n: Number(g.n),
-        users: Number(g.u),
+        users: Number(g.users.size),
         first: Number(g.f),
         last: Number(g.l),
         rid: Number(g.rid),
@@ -2856,29 +2934,69 @@ class Store {
     const total = Number(
       this.db.prepare(`SELECT COUNT(*) AS n FROM messages WHERE ${sqlWhere}`).get(...args).n
     ) || 0;
-    const del = this.db.prepare(
-      `DELETE FROM messages WHERE id IN (
-         SELECT id FROM messages WHERE ${sqlWhere} LIMIT 5000
-       )`
+    // S3：messages 与 fts_bg 同事务、同一份 id 列表删除；batch 100 是为了响应性。
+    const hasFts = fts.tableExists(this.db);
+    const pickIds = this.db.prepare(
+      `SELECT id FROM messages WHERE ${sqlWhere} ORDER BY id LIMIT 100`
     );
+    const delMsgs = this.db.prepare(
+      'DELETE FROM messages WHERE id IN (SELECT value FROM json_each(?))'
+    );
+    const delFts = hasFts
+      ? this.db.prepare('DELETE FROM fts_bg WHERE rowid IN (SELECT value FROM json_each(?))')
+      : null;
+    const mergesOff = hasFts ? fts.disableMerge(this.db) : false;
     let removed = 0;
     let stopped = false;
-    for (;;) {
-      if (typeof shouldStop === 'function' && shouldStop()) {
-        stopped = true;
-        break;
+    try {
+      for (;;) {
+        if (typeof shouldStop === 'function' && shouldStop()) {
+          stopped = true;
+          break;
+        }
+        phase(PH.PRUNE_BATCH_BEGIN, removed);
+        const ids = pickIds.all(...args).map((x) => Number(x.id));
+        let n = 0;
+        if (ids.length) {
+          const json = JSON.stringify(ids);
+          this.db.exec('BEGIN IMMEDIATE');
+          try {
+            if (delFts) delFts.run(json);
+            n = Number(delMsgs.run(json).changes) || 0;
+            this.db.exec('COMMIT');
+          } catch (err) {
+            try {
+              this.db.exec('ROLLBACK');
+            } catch {
+              /* 已回滚 */
+            }
+            throw err;
+          }
+        }
+        phase(PH.PRUNE_BATCH_END);
+        if (!n) break;
+        removed += n;
+        if (typeof onProgress === 'function') {
+          onProgress({ phase: 'messages', done: removed, total });
+        }
+        await new Promise((resolve) => setImmediate(resolve));
       }
-      phase(PH.PRUNE_BATCH_BEGIN, removed);
-      const n = Number(del.run(...args).changes) || 0;
-      phase(PH.PRUNE_BATCH_END);
-      if (!n) break;
-      removed += n;
-      if (typeof onProgress === 'function') {
-        onProgress({ phase: 'messages', done: removed, total });
-      }
-      await new Promise((resolve) => setImmediate(resolve));
+    } finally {
+      // 即使中途抛错/取消也要恢复合并；进程崩溃时由启动 repairConfig 兜底。
+      if (mergesOff) fts.restoreMerge(this.db);
     }
     if (typeof shouldStop === 'function' && shouldStop()) stopped = true;
+    let ftsComplete = null;
+    if (hasFts && !stopped) {
+      const v = fts.verify(this.db);
+      ftsComplete = v.complete;
+      if (!v.complete) {
+        this._ftsReady = false;
+        console.warn(
+          `[索引] prune 后 FTS 不完整 indexed=${v.indexed}/${v.messages} last=${v.lastId} max=${v.maxId}`
+        );
+      }
+    }
 
     let dupesRemoved = 0;
     let highlightsRemoved = 0;
@@ -2959,6 +3077,7 @@ class Store {
     return {
       removed,
       stopped,
+      ftsComplete,
       dupesRemoved,
       highlightsRemoved,
       emptiedRooms,
