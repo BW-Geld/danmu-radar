@@ -11,7 +11,7 @@ let store = null;
 
 async function main() {
   store = new Store(workerData.dbPath, { readOnly: true });
-  if (!workerData.force && store.metaGet('topic_v1')) {
+  if (!workerData.force && !workerData.pending && store.metaGet('topic_v1')) {
     console.log('[回填] 已完成过（meta.topic_v1 存在），跳过');
     parentPort.postMessage({ type: 'done', total: 0 });
     return;
@@ -20,7 +20,9 @@ async function main() {
   let total = 0;
   let lastId = 0;
   for (;;) {
-    const rows = store.pendingTopicRows(batch, lastId);
+    const rows = workerData.force
+      ? store.topicRowsAfterId(batch, lastId)
+      : store.pendingTopicRows(batch, lastId);
     if (!rows.length) break;
     const out = rows.map((r) => ({
       id: r.id,

@@ -173,6 +173,24 @@ async function main() {
   check('stop 后状态为 stopped', service.getState().state === 'stopped');
   check('日志里有就绪记录', logs.some((m) => m.includes('worker 就绪')));
 
+  // ---------------------------------------------------------------- P2-7 worker 崩溃后按退避重试
+  {
+    service.stop();
+    const beforeLogs = logs.length;
+    // 用目录当数据库文件，worker 启动即 fatal + exit
+    service.init({ dbPath: os.tmpdir(), log, test: true });
+    await new Promise((r) => setTimeout(r, 250));
+    const st = service.getState();
+    const since = logs.slice(beforeLogs).filter((m) => m.includes('worker 不可用')).length;
+    check(
+      'P2-7 worker 崩溃进入 unavailable，不在 exit 时立即重建绕过退避',
+      st.state === 'unavailable' && since === 1 && st.retryFails >= 1,
+      JSON.stringify({ state: st.state, since, retryFails: st.retryFails })
+    );
+    service.stop();
+  }
+
+  service.stop();
   store.close();
   for (const f of [DB, `${DB}-wal`, `${DB}-shm`]) if (fs.existsSync(f)) fs.unlinkSync(f);
 

@@ -59,6 +59,11 @@ function run({ dbPath, timeoutMs = 120000 } = {}) {
       clearTimeout(timer);
       finish({ ok: false, error: err.message, ms: Date.now() - t0 });
     });
+    w.once('exit', (code) => {
+      if (done) return;
+      clearTimeout(timer);
+      finish({ ok: false, error: `ckpt worker 提前退出 code=${code}`, ms: Date.now() - t0 });
+    });
   });
 }
 

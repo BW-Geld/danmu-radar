@@ -241,9 +241,13 @@ async function importLibrary(store, file, opts = {}) {
     // 这样 512MB 的内存峰值和「一条超长事务锁住采集」都消失了。
     const BATCH = 5000;
     const batchIds = db.prepare('SELECT id FROM pkg.messages WHERE id > ? ORDER BY id LIMIT ?');
+    // 新入库行把 topic/stem 置空，交给回填按当前 classify 重算；ntxt 保留先让检索可用，
+    // 回填会连同 ntxt 一起更新。旧包里已有的 topic/stem 不能直接保留，否则 _backfillTopics
+    // 只看 topic/stem 是否为空，永远不会覆盖旧口径。
+    const mergeCols = MSG_COLS.map((c) => (c === 'topic' || c === 'stem' ? 'NULL' : c));
     const merge = db.prepare(`
       INSERT OR IGNORE INTO messages(${MSG_COLS.join(',')})
-      SELECT ${MSG_COLS.join(',')} FROM pkg.messages
+      SELECT ${mergeCols.join(',')} FROM pkg.messages
        WHERE id > ? AND id <= ?
     `);
     let lastId = 0;
@@ -279,14 +283,18 @@ async function importLibrary(store, file, opts = {}) {
     say({ phase: 'merged', inserted, dupes, rooms, total });
 
     // 重算：词条分类 + 弹幕潮（导入的行 topic/stem 可能来自旧版本口径）
-    say({ phase: 'recompute', step: 'topics' });
     let n = 0;
-    while (true) {
-      const done = store.backfillTopics(4000);
-      n += done;
-      if (done < 4000) break;
-      say({ phase: 'recompute', step: 'topics', done: n });
-      await new Promise((resolve) => setImmediate(resolve));
+    if (opts.deferTopics) {
+      say({ phase: 'recompute', step: 'topics', deferred: true });
+    } else {
+      say({ phase: 'recompute', step: 'topics' });
+      while (true) {
+        const done = store.backfillTopics(4000);
+        n += done;
+        if (done < 4000) break;
+        say({ phase: 'recompute', step: 'topics', done: n });
+        await new Promise((resolve) => setImmediate(resolve));
+      }
     }
 
     const from = Number(meta.from) || 0;
@@ -298,13 +306,23 @@ async function importLibrary(store, file, opts = {}) {
       const f = store.rebuildFloods({ since: from });
       floods = f.events;
     }
-    say({ phase: 'done', inserted, dupes, rooms, topics: n, floods, floodPending: !!opts.deferFloods });
+    say({
+      phase: 'done',
+      inserted,
+      dupes,
+      rooms,
+      topics: n,
+      topicsPending: !!opts.deferTopics,
+      floods,
+      floodPending: !!opts.deferFloods,
+    });
     return {
       ok: true,
       inserted,
       dupes,
       rooms,
       topics: n,
+      topicsPending: !!opts.deferTopics,
       floods,
       floodPending: !!opts.deferFloods,
       from,

@@ -169,7 +169,7 @@ function buildStep(db, { batch = 5000 } = {}) {
     .all(last, batch);
   if (!rows.length) return { rows: 0, done: true, lastId: last, ms: 0 };
 
-  const ins = db.prepare(`INSERT OR IGNORE INTO ${TABLE}(rowid, t) VALUES(?, ?)`);
+  const ins = db.prepare(`INSERT OR REPLACE INTO ${TABLE}(rowid, t) VALUES(?, ?)`);
   let committed = false;
   db.exec('BEGIN IMMEDIATE');
   try {

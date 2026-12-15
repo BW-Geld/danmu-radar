@@ -242,6 +242,12 @@ function installSlowProbe(db) {
       if (p === 'prepare') {
         return (sql) => {
           const st = v.call(t, sql);
+          // Node 26 的 node:sqlite 遇到超出安全整数范围的 run() 返回值会直接抛
+          // ERR_OUT_OF_RANGE；contentless FTS5 的 DELETE 会把 last_insert_rowid
+          // 置成一个超大哨兵值。给 run 单独准备一份 BigInt 读取的语句，读出后
+          // 再转回 Number：普通写入的 changes/rowid 仍保持数字，FTS 哨兵不会让
+          // 后续任何 DELETE/UPDATE 的 run() 崩掉（get/all 仍走原语句）。
+          let runStmt = null;
           return new Proxy(st, {
             get(s, q) {
               const w = Reflect.get(s, q);
@@ -249,7 +255,15 @@ function installSlowProbe(db) {
                 return (...a) => {
                   const t0 = Date.now();
                   try {
-                    return w.apply(s, a);
+                    if (!runStmt) {
+                      runStmt = v.call(t, sql);
+                      if (typeof runStmt.setReadBigInts === 'function') runStmt.setReadBigInts(true);
+                      else runStmt = s;
+                    }
+                    const r = runStmt.run(...a);
+                    if (r && typeof r.changes === 'bigint') r.changes = Number(r.changes);
+                    if (r && typeof r.lastInsertRowid === 'bigint') r.lastInsertRowid = Number(r.lastInsertRowid);
+                    return r;
                   } finally {
                     slow(Date.now() - t0, sql);
                   }
@@ -2753,7 +2767,7 @@ class Store {
       });
       worker.once('error', (err) => finish(err));
       worker.once('exit', (code) => {
-        if (!settled && code !== 0) finish(new Error('worker 退出码 ' + code));
+        if (!settled) finish(new Error('worker 退出码 ' + code));
       });
     });
   }
@@ -3431,6 +3445,15 @@ class Store {
       .all(Number(afterId) || 0, Math.max(1, Number(limit) || 500));
   }
 
+  /** 只读：强制重算时按主键游标遍历全部 chat 行。 */
+  topicRowsAfterId(limit = 500, afterId = 0) {
+    return this.db
+      .prepare(
+        "SELECT id, txt FROM messages WHERE id > ? AND kind = 'chat' ORDER BY id LIMIT ?"
+      )
+      .all(Number(afterId) || 0, Math.max(1, Number(limit) || 500));
+  }
+
   /** 主线程写：把 worker 算好的 topic/stem/ntxt 按 200 行一个小事务写回。 */
   applyTopicRows(rows) {
     if (!rows || !rows.length) return 0;
@@ -3439,7 +3462,7 @@ class Store {
     const ftsLastId = hasFts ? Number(fts.metaGet(this.db, fts.LAST_ID_KEY) || 0) : 0;
     const delFts = hasFts ? this.stmt('DELETE FROM fts_bg WHERE rowid = ?') : null;
     const insFts = hasFts
-      ? this.stmt('INSERT OR IGNORE INTO fts_bg(rowid, t) VALUES(?, ?)')
+      ? this.stmt('INSERT OR REPLACE INTO fts_bg(rowid, t) VALUES(?, ?)')
       : null;
     let n = 0;
     for (let i = 0; i < rows.length; i += 200) {
@@ -3493,7 +3516,7 @@ class Store {
     const ftsLastId = hasFts ? Number(fts.metaGet(this.db, fts.LAST_ID_KEY) || 0) : 0;
     const delFts = hasFts ? this.stmt('DELETE FROM fts_bg WHERE rowid = ?') : null;
     const insFts = hasFts
-      ? this.stmt('INSERT OR IGNORE INTO fts_bg(rowid, t) VALUES(?, ?)')
+      ? this.stmt('INSERT OR REPLACE INTO fts_bg(rowid, t) VALUES(?, ?)')
       : null;
     this.exec('BEGIN IMMEDIATE');
     try {

@@ -87,6 +87,17 @@ function psQuote(s) {
   return `'${String(s).replace(/'/g, "''")}'`;
 }
 
+function portListening(port = 7788) {
+  let netstat = '';
+  try {
+    netstat = execFileSync('netstat', ['-ano'], { encoding: 'utf8', windowsHide: true });
+  } catch {
+    /* 查不到就按未运行处理；打包前仍应人工确认 */
+  }
+  const re = new RegExp(`:${port}\\s`);
+  return netstat.split(/\r?\n/).some((line) => re.test(line) && /LISTENING/i.test(line));
+}
+
 function build() {
   // 从零建 staging：只放源码、运行时和空 data/.keep。
   // 不碰 dist\弹幕雷达-便携版\data，所以 7788 在跑也能安全组装。
@@ -94,9 +105,23 @@ function build() {
   fs.mkdirSync(STAGE_PKG, { recursive: true });
 
   // 引擎单独放 runtime\，根目录只留用户该点的东西（避免有人去双击 node.exe）
-  const nodeExe = process.execPath;
+  const nodeExe = process.env.DANMU_RUNTIME_NODE || process.execPath;
+  if (!fs.existsSync(nodeExe)) {
+    throw new Error(`runtime node 不存在：${nodeExe}`);
+  }
   fs.mkdirSync(path.join(STAGE_PKG, 'runtime'), { recursive: true });
   fs.copyFileSync(nodeExe, path.join(STAGE_PKG, 'runtime', 'node.exe'));
+  let runtimeInfo = `node=${process.version}, sqlite=${process.versions.sqlite || '?'}`;
+  try {
+    runtimeInfo = execFileSync(
+      nodeExe,
+      ['-p', "process.versions.node + ' sqlite=' + (process.versions.sqlite || '?')"],
+      { encoding: 'utf8', windowsHide: true }
+    ).trim();
+  } catch {
+    /* 只是日志，版本仍以实际打包文件为准 */
+  }
+  console.log(`  runtime: ${nodeExe} (${runtimeInfo})`);
 
   copyDir(path.join(ROOT, 'server'), path.join(STAGE_PKG, 'server'));
   copyDir(path.join(ROOT, 'web'), path.join(STAGE_PKG, 'web'));
@@ -154,6 +179,10 @@ function build() {
 
 function syncToDist(stageRoot) {
   const pkg = path.join(stageRoot, NAME);
+  // 同步会整体替换 dist 的 runtime/ 与 server/；live 正在用 dist 时绝不能覆盖。
+  if (portListening(7788)) {
+    throw new Error('检测到 7788 正在监听（live 运行中），拒绝同步 dist。请先停 7788 再打包。');
+  }
   fs.mkdirSync(OUT, { recursive: true });
 
   // 只替换受管理的目录和根文件；data/ 原样留在 dist 里，绝不删除。
@@ -246,4 +275,5 @@ function main() {
   if (process.argv.includes('--zip')) zip(stageRoot);
 }
 
-main();
+if (require.main === module) main();
+module.exports = { portListening, build, syncToDist, zip, main };

@@ -8,6 +8,8 @@ const path = require('node:path');
 const { DatabaseSync } = require('node:sqlite');
 const { Store } = require('../server/db');
 const { exportLibrary, importLibrary } = require('../server/library');
+const { classify } = require('../server/topics');
+const { stemOf, keyOf } = require('../server/text');
 
 let pass = 0;
 let fail = 0;
@@ -88,6 +90,30 @@ function seed(store) {
   dstStore.open();
   const r1 = await importLibrary(dstStore, anonPack.file);
   ok(r1.inserted === 201 && r1.dupes === 0, '空库导入：全部新增', `新增 ${r1.inserted} / 重复 ${r1.dupes}`);
+
+  // P2-4：旧库包里的 topic/stem/ntxt 是旧口径，导入后必须按当前 classify 重算
+  {
+    const staleFile = path.join(dir, 'stale-topic.db');
+    fs.copyFileSync(anonPack.file, staleFile);
+    const sp = new DatabaseSync(staleFile);
+    sp.prepare("UPDATE messages SET topic = '旧话题', stem = '旧词干', ntxt = '旧文本'").run();
+    sp.close();
+    const dstStale = new Store(path.join(dir, 'dst-stale.db'));
+    try {
+      const rs = await importLibrary(dstStale, staleFile);
+      const rows = dstStale.db.prepare('SELECT txt, topic, stem, ntxt FROM messages').all();
+      const badRows = rows.filter(
+        (r) => r.topic !== classify(r.txt) || r.stem !== stemOf(r.txt) || r.ntxt !== keyOf(r.txt)
+      );
+      ok(
+        rs.inserted === 201 && rows.length === 201 && badRows.length === 0,
+        '旧库包导入：topic/stem/ntxt 按当前 classify 重算',
+        `inserted=${rs.inserted} bad=${badRows.length}`
+      );
+    } finally {
+      dstStale.close();
+    }
+  }
 
   // 3. 再导一遍
   const r2 = await importLibrary(dstStore, anonPack.file);

@@ -160,6 +160,12 @@
       unavailable: '缺口统计暂不可用，请稍后重试',
     },
 
+    /** 录播导入：失败时在界面留错误态 */
+    VOD: {
+      listFailed: '录播列表加载失败：{msg}',
+      previewFailed: '查询失败：{msg}',
+    },
+
     /** 填 {key} 占位符；缺失的键原样保留，方便测试发现漏填 */
     fill(tpl, vars) {
       return String(tpl == null ? '' : tpl).replace(/\{(\w+)\}/g, (all, key) =>

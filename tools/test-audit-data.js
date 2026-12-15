@@ -143,6 +143,25 @@ const origFetch = global.fetch;
     await assert.rejects(() => vod.fetchMeta(showId, { retries: 0, timeout: 1000 }), (e) => e.code === 'VOD_META');
     ok('P1-8 fetchMeta 校验 res.ok 并重试，耗尽抛 VOD_META');
 
+    // P2-9 fetchMeta 超时受预算约束、有限重试
+    let sawSignal = null;
+    global.fetch = async (_url, opts) => {
+      sawSignal = opts && opts.signal;
+      return new Promise((_resolve, reject) => {
+        if (!opts || !opts.signal) return reject(new Error('missing timeout signal'));
+        const keep = setTimeout(() => {}, 5000);
+        opts.signal.addEventListener('abort', () => {
+          clearTimeout(keep);
+          reject(opts.signal.reason || new Error('aborted'));
+        });
+      });
+    };
+    const t0 = Date.now();
+    await assert.rejects(() => vod.fetchMeta(showId, { retries: 1, timeout: 50 }), (e) => e.code === 'VOD_META');
+    assert.ok(sawSignal, 'fetchMeta 应带 AbortSignal 超时');
+    assert.ok(Date.now() - t0 < 2000, `超时 + 重试预算过长：${Date.now() - t0}ms`);
+    ok('P2-9 fetchMeta 15s 超时信号 + 有限重试，超时预算内失败');
+
     // importVod meta 失败不写 vod_import
     global.fetch = async () => ({ ok: false, status: 503, text: async () => 'bad' });
     const bad = await vod.importVod(store, 'ZzYyXxWwVvUuTt');

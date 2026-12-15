@@ -1,4 +1,4 @@
-﻿'use strict';
+'use strict';
 
 /** flood 只读计算：独立 worker，主线程只负责最后 36 行写。 */
 
@@ -34,6 +34,12 @@ function compute({ dbPath, opts = {}, timeoutMs = 60000 }) {
       done = true;
       clearTimeout(timer);
       reject(err);
+    });
+    w.once('exit', (code) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      reject(new Error(`flood worker 提前退出 code=${code}`));
     });
   });
 }

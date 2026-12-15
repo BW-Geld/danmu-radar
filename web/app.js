@@ -3368,25 +3368,47 @@ async function loadVod() {
   try {
     const d = await api('/api/vod');
     renderVod(d.imports || []);
-  } catch {
-    /* 服务端版本较旧时忽略 */
+  } catch (err) {
+    const box = $('#vod-done');
+    if (!box) return;
+    box.textContent = '';
+    box.append(h('p', 'hint', COPY.fill(COPY.VOD.listFailed, { msg: err.message || '未知错误' })));
   }
 }
+
+let vodPreviewSeq = 0;
+let vodImportSeq = 0;
+
+$('#vod-input')?.addEventListener('input', () => {
+  // 输入变化后，之前发出去还没回来的预览结果作废。
+  vodPreviewSeq++;
+  const pv = $('#vod-preview');
+  if (pv) pv.disabled = false;
+  const st = $('#vod-status');
+  if (st) st.textContent = '';
+});
 
 $('#vod-preview')?.addEventListener('click', async () => {
   const input = $('#vod-input').value.trim();
   if (!input) return toast('先粘贴录播链接', true);
+  const btn = $('#vod-preview');
   const st = $('#vod-status');
+  const seq = ++vodPreviewSeq;
+  if (btn) btn.disabled = true;
   st.textContent = '正在查询…';
   try {
     const d = await api(`/api/vod/preview?input=${encodeURIComponent(input)}`);
+    if (seq !== vodPreviewSeq || input !== $('#vod-input').value.trim()) return;
     if (!d.ok) throw new Error(d.error || '查询失败');
     st.textContent =
       `${d.title}　时长 ${Math.round((d.duration || 0) / 60)} 分钟 · 接口报 ${fmtNum(d.count)} 条` +
       (d.done ? `（已导入过 ${fmtNum(d.done.imported)} 条，再导入会重复，除非先删除）` : '');
   } catch (err) {
-    st.textContent = '';
+    if (seq !== vodPreviewSeq) return;
+    st.textContent = COPY.fill(COPY.VOD.previewFailed, { msg: err.message || '未知错误' });
     toast(err.message, true);
+  } finally {
+    if (seq === vodPreviewSeq && btn) btn.disabled = false;
   }
 });
 
@@ -3395,6 +3417,7 @@ $('#vod-import')?.addEventListener('click', async () => {
   if (!input) return toast('先粘贴录播链接', true);
   const btn = $('#vod-import');
   const st = $('#vod-status');
+  const seq = ++vodImportSeq;
   btn.disabled = true;
   st.textContent = '正在拉取弹幕…（一万条大约要 30 秒）';
 
@@ -3415,6 +3438,7 @@ $('#vod-import')?.addEventListener('click', async () => {
         throw err;
       }
     }
+    if (seq !== vodImportSeq || input !== $('#vod-input').value.trim()) return;
     st.textContent =
       `已导入 ${fmtNum(d.imported)} 条 / ${fmtNum(d.users)} 人（人均 ${d.perUser} 条，` +
       `${d.density ? d.density + ' 条/分钟' : '时间轴不可用'}）`;
@@ -3425,10 +3449,11 @@ $('#vod-import')?.addEventListener('click', async () => {
     await refreshRooms();
     refreshStats();
   } catch (err) {
+    if (seq !== vodImportSeq) return;
     st.textContent = '';
     toast(err.message, true);
   } finally {
-    btn.disabled = false;
+    if (seq === vodImportSeq) btn.disabled = false;
   }
 });
 

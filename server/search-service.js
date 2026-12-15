@@ -141,7 +141,10 @@ function warmTick() {
     workerData: { dbPath: cfg.dbPath, fromId: warmCursor, limit: cfg.warmChunk },
   });
   warmWorker = w;
+  let settled = false;
   w.once('message', (msg) => {
+    if (settled) return;
+    settled = true;
     warmWorker = null;
     try {
       w.terminate();
@@ -168,8 +171,17 @@ function warmTick() {
     warmSchedule(cfg.warmGapMs);
   });
   w.once('error', (err) => {
+    if (settled) return;
+    settled = true;
     warmWorker = null;
     log(`[检索] ntxt 预热错误：${err.message}`);
+    warmSchedule(60000);
+  });
+  w.once('exit', (code) => {
+    if (settled) return;
+    settled = true;
+    warmWorker = null;
+    log(`[检索] ntxt 预热 worker 提前退出 code=${code}`);
     warmSchedule(60000);
   });
 }

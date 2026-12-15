@@ -428,7 +428,7 @@ setInterval(autoPrune, 12 * 3600 * 1000).unref();
 
 /** 回填 topic / stem（老库一次性），再定时重建弹幕潮事件 */
 let backfillBusy = false;
-function backfillDerived({ force = false, lockHeld = false } = {}) {
+function backfillDerived({ force = false, lockHeld = false, pending = false } = {}) {
   if (backfillBusy) {
     console.warn('[维护] 回填跳过：上一轮未完成');
     return Promise.resolve({ ok: false, skipped: 'busy' });
@@ -455,7 +455,7 @@ function backfillDerived({ force = false, lockHeld = false } = {}) {
     };
     try {
       worker = new Worker(path.join(__dirname, 'backfill-worker.js'), {
-        workerData: { dbPath: store.path, batch: 500, force: !!force },
+        workerData: { dbPath: store.path, batch: 500, force: !!force, pending: !!pending },
       });
     } catch (err) {
       console.warn(`[维护] 回填 worker 启动失败：${err.message}`);
@@ -941,11 +941,12 @@ collector.on('dbgone', (err) => {
 
 // ---------------------------------------------------------------- helpers
 
-function json(res, code, obj) {
+function json(res, code, obj, headers) {
   const body = JSON.stringify(obj);
   res.writeHead(code, {
     'content-type': 'application/json; charset=utf-8',
     'cache-control': 'no-store',
+    ...(headers || {}),
   });
   res.end(body);
 }
@@ -1084,87 +1085,119 @@ async function sendCsvText(res, filename, text) {
 
 /** 把请求体流式落盘，避免 512MB 库包先整块进内存。 */
 async function receiveFile(req, dest, limit = 512 * 1024 * 1024) {
-  const out = fs.createWriteStream(dest);
-  let size = 0;
-  let outError = null;
-  out.on('error', (err) => {
-    outError = err;
-  });
-  const waitDrain = () =>
-    new Promise((resolve, reject) => {
-      const cleanup = () => {
-        out.off('drain', onDrain);
-        out.off('error', onError);
-        out.off('close', onClose);
-      };
-      const onDrain = () => { cleanup(); resolve(); };
-      const onError = (err) => { cleanup(); reject(err); };
-      const onClose = () => { cleanup(); resolve(); };
-      out.on('drain', onDrain);
-      out.on('error', onError);
-      out.on('close', onClose);
-    });
-  const waitFinish = () =>
-    new Promise((resolve, reject) => {
-      const cleanup = () => {
-        out.off('finish', onFinish);
-        out.off('error', onError);
-        out.off('close', onClose);
-      };
-      const onFinish = () => { cleanup(); resolve(); };
-      const onError = (err) => { cleanup(); reject(err); };
-      const onClose = () => { cleanup(); resolve(); };
-      out.on('finish', onFinish);
-      out.on('error', onError);
-      out.on('close', onClose);
-      out.end();
-    });
-  try {
-    for await (const chunk of req) {
-      if (outError) throw outError;
+  return new Promise((resolve, reject) => {
+    const out = fs.createWriteStream(dest);
+    let size = 0;
+    let done = false;
+    let ended = false;
+    const cleanupReq = () => {
+      req.off('data', onData);
+      req.off('end', onEnd);
+      req.off('aborted', onAborted);
+      req.off('close', onReqClose);
+      out.off('error', onOutError);
+    };
+    const fail = (err) => {
+      if (done) return;
+      done = true;
+      cleanupReq();
+      try {
+        out.destroy();
+      } catch {
+        /* ignore */
+      }
+      fs.promises.rm(dest, { force: true }).catch(() => {});
+      reject(err);
+    };
+    const onData = (chunk) => {
+      if (done) return;
       size += chunk.length;
       if (size > limit) {
         const err = new Error('文件太大');
         err.code = 'FILE_TOO_LARGE';
-        throw err;
+        err.status = 413;
+        fail(err);
+        return;
       }
-      if (!out.write(chunk)) await waitDrain();
-    }
-    if (outError) throw outError;
-    await waitFinish();
-    return size;
-  } catch (err) {
-    try {
-      out.destroy();
-    } catch {}
-    await fs.promises.rm(dest, { force: true }).catch(() => {});
-    throw err;
-  }
+      if (!out.write(chunk)) {
+        req.pause();
+        out.once('drain', () => {
+          if (!done) req.resume();
+        });
+      }
+    };
+    const onEnd = () => {
+      if (done) return;
+      ended = true;
+      out.end();
+    };
+    const onReqError = (err) => fail(err);
+    const onAborted = () => fail(new Error('上传中断'));
+    const onReqClose = () => {
+      if (!done && !ended) fail(new Error('上传中断'));
+    };
+    const onOutError = (err) => fail(err);
+    req.on('data', onData);
+    req.on('end', onEnd);
+    req.on('error', onReqError);
+    req.on('aborted', onAborted);
+    req.on('close', onReqClose);
+    out.on('error', onOutError);
+    out.on('finish', () => {
+      if (done) return;
+      done = true;
+      cleanupReq();
+      resolve(size);
+    });
+  });
 }
 
 function readBody(req, limit = 1 << 20) {
   return new Promise((resolve, reject) => {
     let size = 0;
+    let done = false;
     const chunks = [];
-    req.on('data', (c) => {
+    const cleanup = () => {
+      req.off('data', onData);
+      req.off('end', onEnd);
+    };
+    const fail = (err) => {
+      if (done) return;
+      done = true;
+      cleanup();
+      reject(err);
+    };
+    const onData = (c) => {
+      if (done) return;
       size += c.length;
       if (size > limit) {
-        reject(new Error('请求体过大'));
-        req.destroy();
+        const err = new Error('请求体过大');
+        err.code = 'BODY_TOO_LARGE';
+        err.status = 413;
+        fail(err);
         return;
       }
       chunks.push(c);
-    });
-    req.on('end', () => {
+    };
+    const onEnd = () => {
+      if (done) return;
+      done = true;
+      cleanup();
       const raw = Buffer.concat(chunks).toString('utf8');
       if (!raw) return resolve({});
       try {
         resolve(JSON.parse(raw));
       } catch {
-        reject(new Error('JSON 解析失败'));
+        const err = new Error('JSON 解析失败');
+        err.code = 'BAD_JSON';
+        err.status = 400;
+        reject(err);
       }
-    });
-    req.on('error', reject);
+    };
+    const onError = (err) => fail(err);
+    req.on('data', onData);
+    req.on('end', onEnd);
+    req.on('error', onError);
   });
 }
 
@@ -2272,10 +2305,13 @@ async function handleApi(req, res, url) {
     } catch (err) {
       releaseMaintenance();
       fs.rm(tmp, { force: true }, () => {});
-      return json(res, err.code === 'FILE_TOO_LARGE' || err.message === '文件太大' ? 413 : 400, {
-        ok: false,
-        error: err.message,
-      });
+      const status = err.code === 'FILE_TOO_LARGE' || err.message === '文件太大' ? 413 : 400;
+      return json(
+        res,
+        status,
+        { ok: false, error: err.message },
+        status === 413 ? { Connection: 'close' } : undefined
+      );
     }
     if (!size) {
       releaseMaintenance();
@@ -2286,6 +2322,7 @@ async function handleApi(req, res, url) {
       const out = await library.importLibrary(store, tmp, {
         onProgress: (x) => broadcast('libprogress', x),
         // 导入响应先返回；弹幕潮在后台从导入起始时间重算，避免请求线程一直等全表扫。
+        deferTopics: true,
         deferFloods: true,
       });
       afterWrite({ userIndex: true });
@@ -2294,10 +2331,25 @@ async function handleApi(req, res, url) {
         releaseLock = false;
         setTimeout(() => {
           (async () => {
+            let topicsDone = 0;
+            if (out.topicsPending) {
+              broadcast('libprogress', { phase: 'recompute', step: 'topics' });
+              const t = await backfillDerived({ pending: true, lockHeld: true });
+              if (!t.ok) throw new Error(`回填词条分类未完成：${t.skipped || t.detail || 'unknown'}`);
+              topicsDone = t.total || 0;
+              afterWrite({ userIndex: true });
+              broadcast('libprogress', { phase: 'recompute', step: 'topics', done: topicsDone });
+            }
             broadcast('libprogress', { phase: 'recompute', step: 'floods' });
             // 没有新入库行就没有弹幕潮变化；有新增行时 from=0 表示全量，走 worker 不算阻塞。
             if (!out.inserted) {
-              broadcast('libprogress', { phase: 'done', inserted: out.inserted, dupes: out.dupes, floods: 0 });
+              broadcast('libprogress', {
+                phase: 'done',
+                inserted: out.inserted,
+                dupes: out.dupes,
+                topics: topicsDone,
+                floods: 0,
+              });
               return;
             }
             const f = await runFloodJob({ since: out.from || 0 });
@@ -2306,7 +2358,7 @@ async function handleApi(req, res, url) {
               inserted: out.inserted,
               dupes: out.dupes,
               rooms: out.rooms,
-              topics: out.topics,
+              topics: topicsDone,
               floods: f.events,
               floodPending: false,
             });
@@ -2340,27 +2392,41 @@ async function handleApi(req, res, url) {
   if (p === '/vod/preview' && req.method === 'GET') {
     const showId = vod.parseShowId(q.get('input') || '');
     if (!showId) return json(res, 400, { ok: false, error: '没认出录播 ID' });
-    let meta;
-    try {
-      meta = await vod.fetchMeta(showId);
-    } catch (err) {
-      return json(res, 502, { ok: false, error: err.message });
+    if (!beginMaintenance('vod-preview')) {
+      return json(res, 409, { ok: false, error: maintenanceError() });
     }
-    const cnt = await vod.fetchCount(showId);
-    const done = store.getVodImport(showId);
-    return json(res, 200, { ok: true, ...meta, count: cnt.ok ? cnt.count : null, error: cnt.ok ? null : cnt.msg, done });
+    try {
+      let meta;
+      try {
+        meta = await vod.fetchMeta(showId);
+      } catch (err) {
+        return json(res, 502, { ok: false, error: err.message });
+      }
+      const cnt = await vod.fetchCount(showId);
+      const done = store.getVodImport(showId);
+      return json(res, 200, { ok: true, ...meta, count: cnt.ok ? cnt.count : null, error: cnt.ok ? null : cnt.msg, done });
+    } finally {
+      endMaintenance();
+    }
   }
 
   if (p === '/import/vod' && req.method === 'POST') {
     const body = await readBody(req);
     const input = body.input || '';
     if (!input) return json(res, 400, { ok: false, error: '请粘贴录播链接或 ID' });
-    const result = await vod.importVod(store, input, {
-      force: !!body.force,
-      onProgress: (x) => broadcast('vodprogress', x),
-    });
-    if (result.ok) afterWrite({ userIndex: true, rooms: true });
-    return json(res, result.ok ? 200 : 400, result);
+    if (!beginMaintenance('vod-import')) {
+      return json(res, 409, { ok: false, error: maintenanceError() });
+    }
+    try {
+      const result = await vod.importVod(store, input, {
+        force: !!body.force,
+        onProgress: (x) => broadcast('vodprogress', x),
+      });
+      if (result.ok) afterWrite({ userIndex: true, rooms: true });
+      return json(res, result.ok ? 200 : 400, result);
+    } finally {
+      endMaintenance();
+    }
   }
 
   const vodMatch = p.match(/^\/vod\/([A-Za-z0-9]+)$/);
@@ -2438,7 +2504,15 @@ const server = http.createServer(async (req, res) => {
       await handleApi(req, res, url);
     } catch (err) {
       console.error('[API]', err);
-      if (!res.headersSent) json(res, 500, { ok: false, error: err.message });
+      if (!res.headersSent) {
+        const status = Number.isInteger(err && err.status) ? err.status : err && err.code === 'FILE_TOO_LARGE' ? 413 : 500;
+        json(
+          res,
+          status,
+          { ok: false, error: err.message },
+          status >= 400 && status < 500 ? { Connection: 'close' } : undefined
+        );
+      }
       else res.end();
     }
     return;

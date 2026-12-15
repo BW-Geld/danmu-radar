@@ -185,7 +185,10 @@ class StatsService {
       return;
     }
     this.worker = w;
+    let settled = false;
     w.once('message', (msg) => {
+      if (settled) return;
+      settled = true;
       this.busy = false;
       this.worker = null;
       try {
@@ -208,9 +211,25 @@ class StatsService {
       this._statsRefreshPending = false;
     });
     w.once('error', (err) => {
+      if (settled) return;
+      settled = true;
       this.busy = false;
       this.worker = null;
+      try {
+        w.terminate();
+      } catch {
+        /* ignore */
+      }
       this.log(`[统计] worker 错误：${err.message}`);
+      this.schedule(this._statsRefreshPending ? 50 : MIN_INTERVAL_MS);
+      this._statsRefreshPending = false;
+    });
+    w.once('exit', (code) => {
+      if (settled) return;
+      settled = true;
+      this.busy = false;
+      this.worker = null;
+      this.log(`[统计] worker 提前退出 code=${code}`);
       this.schedule(this._statsRefreshPending ? 50 : MIN_INTERVAL_MS);
       this._statsRefreshPending = false;
     });
@@ -236,7 +255,10 @@ class StatsService {
       return;
     }
     this.roomsWorker = w;
+    let settled = false;
     w.once('message', (msg) => {
+      if (settled) return;
+      settled = true;
       this.roomsBusy = false;
       this.roomsWorker = null;
       try {
@@ -260,10 +282,26 @@ class StatsService {
       this._roomsRefreshPending = false;
     });
     w.once('error', (err) => {
+      if (settled) return;
+      settled = true;
       this.roomsBusy = false;
       this.roomsWorker = null;
+      try {
+        w.terminate();
+      } catch {
+        /* ignore */
+      }
       this.log(`[房间] worker 错误：${err.message}`);
       this.scheduleRooms(ROOMS_INTERVAL_MS);
+    });
+    w.once('exit', (code) => {
+      if (settled) return;
+      settled = true;
+      this.roomsBusy = false;
+      this.roomsWorker = null;
+      this.log(`[房间] worker 提前退出 code=${code}`);
+      this.scheduleRooms(this._roomsRefreshPending ? 0 : ROOMS_INTERVAL_MS);
+      this._roomsRefreshPending = false;
     });
   }
 

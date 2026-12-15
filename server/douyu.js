@@ -145,6 +145,7 @@ class DanmuClient extends EventEmitter {
     this.keepTimer = null;
     this.reconnectDelay = 1000;
     this.stopped = false;
+    this.dropping = false;
     this.connected = false;
     this.portIndex = 0;
     this.stats = { received: 0, chats: 0, reconnects: 0, lateFrames: 0, since: Date.now() };
@@ -157,6 +158,7 @@ class DanmuClient extends EventEmitter {
 
   async start() {
     this.stopped = false;
+    this.dropping = false;
     await this._connect();
   }
 
@@ -168,14 +170,23 @@ class DanmuClient extends EventEmitter {
     const ws = new WSClient({ host: HOST, port, origin: 'https://www.douyu.com' });
     this.ws = ws;
 
-    ws.on('message', (payload) => this._onPayload(payload));
-    ws.on('close', () => this._onDrop('连接关闭'));
-    ws.on('error', (err) => this._onDrop(err.message));
+    ws.on('message', (payload) => {
+      if (this.ws !== ws) return;
+      this._onPayload(payload);
+    });
+    ws.on('close', () => {
+      if (this.ws !== ws) return;
+      this._onDrop('连接关闭', ws);
+    });
+    ws.on('error', (err) => {
+      if (this.ws !== ws) return;
+      this._onDrop(err.message, ws);
+    });
 
     try {
       await ws.connect(8000);
     } catch (err) {
-      this._onDrop(err.message);
+      this._onDrop(err.message, ws);
       return;
     }
 
@@ -183,7 +194,7 @@ class DanmuClient extends EventEmitter {
       ws.send(stt.encode(`type@=loginreq/roomid@=${this.rid}/`));
       ws.send(stt.encode(`type@=joingroup/rid@=${this.rid}/gid@=-9999/`));
     } catch (err) {
-      this._onDrop(err.message);
+      this._onDrop(err.message, ws);
       return;
     }
 
@@ -298,15 +309,19 @@ class DanmuClient extends EventEmitter {
     }
   }
 
-  _onDrop(reason) {
-    if (this.stopped) return;
+  _onDrop(reason, ws = null) {
+    if (this.stopped || this.dropping) return;
+    if (ws && this.ws !== ws) return;
+    this.dropping = true;
     const wasConnected = this.connected;
     this.connected = false;
     clearInterval(this.keepTimer);
-    try {
-      this.ws && this.ws.close();
-    } catch {}
+    this.keepTimer = null;
+    const old = this.ws;
     this.ws = null;
+    try {
+      old && old.close();
+    } catch {}
     this.emit('status', { state: 'offline', reason });
 
     const delay = this.reconnectDelay;
@@ -314,11 +329,15 @@ class DanmuClient extends EventEmitter {
     if (wasConnected) this.stats.reconnects++;
     this.log(`${reason}，${Math.round(delay / 1000)}s 后重连`);
     clearTimeout(this.timer);
-    this.timer = setTimeout(() => this._connect(), delay);
+    this.timer = setTimeout(() => {
+      this.dropping = false;
+      this._connect();
+    }, delay);
   }
 
   stop() {
     this.stopped = true;
+    this.dropping = false;
     clearTimeout(this.timer);
     clearInterval(this.keepTimer);
     this.connected = false;

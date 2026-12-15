@@ -14,6 +14,8 @@ const net = require('node:net');
 const { spawn } = require('node:child_process');
 const { Store } = require('../server/db');
 const { exportLibrary } = require('../server/library');
+const { classify } = require('../server/topics');
+const { stemOf, keyOf } = require('../server/text');
 
 const root = path.join(__dirname, '..');
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'danmu-audit-http-'));
@@ -292,6 +294,14 @@ let sseAbort = null;
     assert.strictEqual(ij.floodPending, true, '导入应先返回，弹幕潮后台重算');
     const during = await postJson(base + '/api/admin/floods', { since: Date.now() - 3600000 });
     assert.strictEqual(during.status, 409, '后台重算期间维护锁必须仍被持有');
+    const pv = await fetch(base + '/api/vod/preview?input=AbCdEfGhIjKlMn');
+    assert.strictEqual(pv.status, 409, 'P2-9 维护锁内预览应 409');
+    const vi = await fetch(base + '/api/import/vod', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', Origin: base },
+      body: JSON.stringify({ input: 'AbCdEfGhIjKlMn' }),
+    });
+    assert.strictEqual(vi.status, 409, 'P2-9 维护锁内录播导入应 409');
     let released = false;
     for (let i = 0; i < 40; i++) {
       await wait(100);
@@ -303,7 +313,19 @@ let sseAbort = null;
       assert.strictEqual(r.status, 409, '释放前应一直是 409');
     }
     assert.strictEqual(released, true, '后台重算结束后必须释放维护锁');
-    ok('P0-6 库包导入弹幕潮后台 worker，完成前持锁、完成后释放');
+    ok('P0-6 库包导入弹幕潮后台 worker，完成前持锁、完成后释放；P2-9 预览/导入维护锁互斥 409');
+    assert.strictEqual(ij.topicsPending, true, '词条分类应随库包导入后台重算');
+    const checked = new Store(dbPath, { readOnly: true });
+    try {
+      const row = checked.db.prepare("SELECT txt, topic, stem, ntxt FROM messages WHERE rid = 9 LIMIT 1").get();
+      assert.ok(row, '库包行应已入库');
+      assert.strictEqual(row.topic, classify(row.txt));
+      assert.strictEqual(row.stem, stemOf(row.txt));
+      assert.strictEqual(row.ntxt, keyOf(row.txt));
+    } finally {
+      checked.close();
+    }
+    ok('P2-4 库包导入后台 worker 用当前 classify 重算 topic/stem/ntxt');
   }
 
   {
@@ -320,6 +342,23 @@ let sseAbort = null;
     const ping = await fetch(uploadBase + '/api/ping');
     assert.strictEqual(ping.status, 200);
     ok('P1-2 上传超限 413 且服务不崩');
+
+    // P2-8 请求体错误：畸形 JSON 400、超限 413，带 Connection: close
+    const badJson = await raw(
+      port,
+      `POST /api/prefs HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nOrigin: ${base}\r\nContent-Type: application/json\r\nContent-Length: 4\r\nConnection: close\r\n\r\n{bad`
+    );
+    assert.match(badJson, /^HTTP\/1\.1 400/);
+    assert.match(badJson, /connection:\s*close/i);
+    ok('P2-8 畸形 JSON 返回 400 + Connection: close');
+    const bigBody = 'x'.repeat((1 << 20) + 10);
+    const bigReq = await raw(
+      port,
+      `POST /api/prefs HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nOrigin: ${base}\r\nContent-Type: application/json\r\nContent-Length: ${bigBody.length}\r\nConnection: close\r\n\r\n${bigBody}`
+    );
+    assert.match(bigReq, /^HTTP\/1\.1 413/);
+    assert.match(bigReq, /connection:\s*close/i);
+    ok('P2-8 请求体超 1MB 返回 413 + Connection: close');
   }
 
   // ---- P1-9 优雅退出 + SSE ----

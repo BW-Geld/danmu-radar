@@ -61,15 +61,22 @@ function verifyInWorker(dbPath) {
       resolve({ ok: false, error: err.message });
       return;
     }
-    w.once('message', (msg) => {
+    let settled = false;
+    const settle = (out) => {
+      if (settled) return;
+      settled = true;
       try {
         w.terminate();
       } catch {
         /* ignore */
       }
-      resolve(msg);
+      resolve(out);
+    };
+    w.once('message', (msg) => settle(msg));
+    w.once('error', (err) => settle({ ok: false, error: err.message }));
+    w.once('exit', (code) => {
+      if (!settled) settle({ ok: false, error: `verify worker 提前退出 code=${code}` });
     });
-    w.once('error', (err) => resolve({ ok: false, error: err.message }));
     w.unref?.();
   });
 }
@@ -195,4 +202,4 @@ function schedule(store, log, batch) {
   if (timer.unref) timer.unref();
 }
 
-module.exports = { start, stop, isReady };
+module.exports = { start, stop, isReady, verifyInWorker };

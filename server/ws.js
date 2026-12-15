@@ -28,6 +28,8 @@ class WSClient extends EventEmitter {
     this.closed = false;
     this.connectedAt = 0;
     this.lastDataAt = 0;
+    this.msgOpcode = null;
+    this.msgChunks = [];
   }
 
   get alive() {
@@ -157,6 +159,8 @@ class WSClient extends EventEmitter {
 
       if (opcode === 0x8) {
         this.closed = true;
+        this.msgOpcode = null;
+        this.msgChunks = [];
         try {
           this._sendRaw(Buffer.alloc(0), 0x8);
         } catch {}
@@ -169,8 +173,28 @@ class WSClient extends EventEmitter {
         continue;
       }
       if (opcode === 0xa) continue;
-      if (opcode === 0x1 || opcode === 0x2 || opcode === 0x0) {
-        this.emit('message', payload, { fin, opcode });
+      if (opcode === 0x1 || opcode === 0x2) {
+        // 新数据帧：之前未完成的分片按协议作废，重新开始累积。
+        if (fin) {
+          this.msgOpcode = null;
+          this.msgChunks = [];
+          this.emit('message', payload, { fin: true, opcode });
+        } else {
+          this.msgOpcode = opcode;
+          this.msgChunks = [payload];
+        }
+        continue;
+      }
+      if (opcode === 0x0) {
+        // continuation：只有已有起始帧时才拼接；控制帧（ping/pong）不打断重组。
+        if (!this.msgOpcode) continue;
+        this.msgChunks.push(payload);
+        if (!fin) continue;
+        const full = this.msgChunks.length === 1 ? this.msgChunks[0] : Buffer.concat(this.msgChunks);
+        const op = this.msgOpcode;
+        this.msgOpcode = null;
+        this.msgChunks = [];
+        this.emit('message', full, { fin: true, opcode: op });
       }
     }
   }
