@@ -85,7 +85,7 @@ function reasonOf(ntxt, exactTerm, synonymTerms) {
 }
 
 /** 从命中结果里挖「强相关」词：窗口共现 + lift */
-function mineCooccurrence(store, hits, excludeTerms, log) {
+function mineCooccurrence(store, hits, excludeTerms, log, range = {}) {
   const byRoom = new Map();
   for (const h of hits) {
     if (!byRoom.has(h.rid)) byRoom.set(h.rid, []);
@@ -152,7 +152,10 @@ function mineCooccurrence(store, hits, excludeTerms, log) {
     const winDf = new Map();
     const winRows = new Set();
     let winTotal = 0;
-    const picked = roomHits.slice(0, 15);
+    // 挖掘样本只从库/物化表按 (cst,id) 取，不能吃展示行：展示行在 FTS 与 instr
+    // 两条路径上来源不同，前 15 条的窗口会跟着漂，共现词和 total 就一起漂。
+    let picked = store.sampleHits(rid, 15, { ...range, useHits: !!range.useHits });
+    if (!picked.length) picked = roomHits.slice(0, 15);
     for (const h of picked) {
       const rows = store.windowMessages(rid, h.cst - WINDOW_MS, h.cst + WINDOW_MS, 400);
       for (const row of rows) {
@@ -323,7 +326,12 @@ function search(store, opts = {}) {
   if (useCooccur && out.length >= 5) {
     try {
       const tMine = Date.now();
-      const mined = mineCooccurrence(store, out, terms, opts.log);
+      const mined = mineCooccurrence(store, out, terms, opts.log, {
+        terms: [exact, ...syn.map((s) => s.norm)],
+        from,
+        to,
+        useHits: v2,
+      });
       ph('mineCooccurrence', tMine);
       cooccur = mined.terms;
       if (!cooccur.length && mined.skipped) {
@@ -459,21 +467,18 @@ function search(store, opts = {}) {
   let groups;
   try {
     const tCounts = Date.now();
-    counts = store.countSearchTerms({
-      exact,
-      synonyms: synTerms,
-      cooccur: coocTerms,
-      rid,
-      from,
-      to,
-      hits,
-    });
-    ph('countSearchTerms', tCounts);
-
-    const tGroups = Date.now();
-    groups = store
-      .groupByTerms(allTerms, { rid, from, to, limit: Math.min(limit, 200), hits })
-      .map((g) => {
+    if (hits) {
+      // 计数和分组共用一次 hits 扫描：计数按所有 kind，分组只对 chat 归并。
+      const cg = store.groupByTerms(allTerms, {
+        rid,
+        from,
+        to,
+        limit: Math.min(limit, 200),
+        hits,
+        counts: { exact, synonyms: synTerms, cooccur: coocTerms },
+      });
+      counts = cg.counts;
+      groups = cg.groups.map((g) => {
         const ntxt = keyOf(g.txt);
         const direct = ntxt.includes(exact) || syn.some((s) => s.norm && ntxt.includes(s.norm));
         if (direct) {
@@ -485,7 +490,36 @@ function search(store, opts = {}) {
           ? { ...g, reason: `强相关：${hit}`, reasonType: 'cooccur' }
           : { ...g, reason: '精确命中', reasonType: 'exact' };
       });
-    ph('groupByTerms', tGroups);
+      ph('countAndGroups', tCounts);
+    } else {
+      counts = store.countSearchTerms({
+        exact,
+        synonyms: synTerms,
+        cooccur: coocTerms,
+        rid,
+        from,
+        to,
+        hits,
+      });
+      ph('countSearchTerms', tCounts);
+
+      const tGroups = Date.now();
+      groups = store
+        .groupByTerms(allTerms, { rid, from, to, limit: Math.min(limit, 200), hits })
+        .map((g) => {
+          const ntxt = keyOf(g.txt);
+          const direct = ntxt.includes(exact) || syn.some((s) => s.norm && ntxt.includes(s.norm));
+          if (direct) {
+            const reason = reasonOf(ntxt, exact, syn);
+            return { ...g, reason: reason.label, reasonType: reason.type };
+          }
+          const hit = coocTerms.find((t) => ntxt.includes(t));
+          return hit
+            ? { ...g, reason: `强相关：${hit}`, reasonType: 'cooccur' }
+            : { ...g, reason: '精确命中', reasonType: 'exact' };
+        });
+      ph('groupByTerms', tGroups);
+    }
   } finally {
     // 临时表必须清：同一连接上残留会让下一次检索读到上一次的命中。
     store.dropHits();

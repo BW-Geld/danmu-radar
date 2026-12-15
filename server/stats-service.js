@@ -142,9 +142,9 @@ class StatsService {
         this.snapshot = { ...msg.stats, at: Date.now(), durMs: Math.round(msg.stats.durMs) };
         this.lastDur = msg.stats.durMs;
         this.persist();
-        this.log(
-          `[统计] 快照 total=${this.snapshot.total} users=${this.snapshot.users} dur=${this.snapshot.durMs}ms impl=${this.snapshot.impl} at=${new Date().toISOString()}`
-        );
+    this.log(
+      `[统计] 快照 total=${this.snapshot.total} users=${this.snapshot.users} dur=${this.snapshot.durMs}ms impl=${this.snapshot.impl} seg=${JSON.stringify(this.snapshot.segMs || {})} at=${new Date().toISOString()}`
+    );
       } else {
         this.log(`[统计] worker 失败：${(msg && msg.error) || 'unknown'}`);
       }

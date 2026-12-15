@@ -146,7 +146,8 @@ async function main() {
 
   // ---------------------------------------------------------------- 超时
   service.stop();
-  service.init({ dbPath: DB, log, test: true, timeoutMs: 300, firstTimeoutMs: 300, queueLimit: 3, queueWaitMs: 2000 });
+  // 环境敏感参数：300ms 连 worker 重建都不够，不是产品行为。
+  service.init({ dbPath: DB, log, test: true, timeoutMs: 1500, firstTimeoutMs: 1500, queueLimit: 3, queueWaitMs: 2000 });
   await service.whenReady();
   const slow = await service.search({ q: '哈哈', limit: 20, stallMs: 2000 });
   check('超时返回 timeout', slow.ok === false && slow.code === 'timeout', JSON.stringify(slow));

@@ -25,7 +25,9 @@ const { Store } = require('../server/db');
 
   const removed = await store.prune(1);
   assert.equal(removed, 5001, `应删 5001 条，实际 ${removed}`);
-  assert.equal(store.stats().total, 2, '缓存应已失效，只剩 2 条');
+  // stats() 是 stale-while-revalidate：先回旧值、后台刷新。这里验的是删库结果，
+  // 用 fresh 绕开缓存，避免把「故意返回旧值」当成回归。
+  assert.equal(store.stats({ fresh: true }).total, 2, '删后应只剩 2 条');
 
   store.close();
   require('node:fs').rmSync(tmp, { force: true });

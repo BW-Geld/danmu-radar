@@ -6,13 +6,21 @@
  * 启动后按 5k 一批续建，每批之间 setImmediate 让出事件循环；构建期间
  * `store._ftsReady` 保持 false，analysis.search 继续走旧 instr 路径。
  * 完成后置 true，新路径才启用。
+ *
+ * 0.7.1：verify 不再在主线程跑——启动时先按 lag 给初值，交给一次性只读
+ * worker 异步确认；周期性 verify 删除，30 秒 tick 只做 O(1) 的 lag 检查。
  */
 
+const path = require('node:path');
+const { Worker } = require('node:worker_threads');
 const fts = require('./fts');
+
+const LAG_LIMIT = 50000;
 
 let running = false;
 let stopped = false;
 let ready = false;
+let bad = false;
 let timer = null;
 
 function isReady() {
@@ -28,14 +36,42 @@ function stop() {
 }
 
 /** 只查 MAX(id) 与 last_id，别在每次 tick 做全表 count。 */
+function readState(store) {
+  const last = Number(fts.metaGet(store.db, fts.LAST_ID_KEY) || 0);
+  const max = Number(store.db.prepare('SELECT COALESCE(MAX(id),0) c FROM messages').get().c);
+  return { last, max, lag: Math.max(0, max - last) };
+}
+
 function hasPending(store) {
   try {
-    const last = Number(fts.metaGet(store.db, fts.LAST_ID_KEY) || 0);
-    const max = Number(store.db.prepare('SELECT COALESCE(MAX(id),0) c FROM messages').get().c);
+    const { max, last } = readState(store);
     return max > last;
   } catch {
     return false;
   }
+}
+
+/** 一次性只读 worker 跑 verify；失败只返回错误，不吞掉。 */
+function verifyInWorker(dbPath) {
+  return new Promise((resolve) => {
+    let w;
+    try {
+      w = new Worker(path.join(__dirname, 'verify-worker.js'), { workerData: { dbPath } });
+    } catch (err) {
+      resolve({ ok: false, error: err.message });
+      return;
+    }
+    w.once('message', (msg) => {
+      try {
+        w.terminate();
+      } catch {
+        /* ignore */
+      }
+      resolve(msg);
+    });
+    w.once('error', (err) => resolve({ ok: false, error: err.message }));
+    w.unref?.();
+  });
 }
 
 async function catchUp(store, { log, batch }) {
@@ -50,18 +86,16 @@ async function catchUp(store, { log, batch }) {
       await new Promise((resolve) => setImmediate(resolve));
     }
     if (total > 0) log(`[索引] FTS 增量补 ${total} 行`);
-    const last = Number(fts.metaGet(store.db, fts.LAST_ID_KEY) || 0);
-    const max = Number(store.db.prepare('SELECT COALESCE(MAX(id),0) c FROM messages').get().c);
-    const lag = Math.max(0, max - last);
-    const v = fts.verify(store.db);
-    // 落后超过 5 万行就明确退回旧路径，不拿半截索引当完整用。
-    if (lag > 50000) {
+    // 周期检查只做 O(1) 的 lag；完整性问题交给启动时的一次性 verify，
+    // 以及 0.7.2 在 prune/deleteRoomData 源头删索引。
+    const { lag } = readState(store);
+    if (lag > LAG_LIMIT) {
       ready = false;
       store._ftsReady = false;
       log(`[索引] FTS 落后 ${lag} 行，检索回退旧路径（下一轮继续补）`);
-    } else {
-      ready = v.indexed === v.expected;
-      store._ftsReady = ready;
+    } else if (!bad) {
+      ready = true;
+      store._ftsReady = true;
     }
   } catch (err) {
     log(`[索引] FTS 增量失败：${err.message}`);
@@ -81,42 +115,70 @@ async function start(store, { log = console.warn, batch = 5000 } = {}) {
   running = true;
   stopped = false;
   try {
-    const before = fts.verify(store.db);
-    if (before.complete) {
-      ready = true;
-      store._ftsReady = true;
-      log(`[索引] FTS 已就绪 indexed=${before.indexed}`);
-      schedule(store, log, batch);
-      return;
-    }
+    // 先建表再判就绪：空库没有 fts_bg 时不能直接置 ready。
+    const hadTable = fts.tableExists(store.db);
     fts.ensure(store.db);
     fts.repairConfig(store.db);
-    log(
-      `[索引] FTS 构建开始 messages=${before.messages} indexed=${before.indexed} last=${before.lastId}`
-    );
-    const started = Date.now();
-    let total = 0;
-    let lastPrint = 0;
-    while (!stopped) {
-      const r = fts.buildStep(store.db, { batch });
-      total += r.rows;
-      if (total - lastPrint >= 200000) {
-        lastPrint = total;
-        const sec = (Date.now() - started) / 1000;
-        log(`[索引] FTS 构建 ${total} 行 ${sec.toFixed(1)}s ${(total / Math.max(sec, 0.001)).toFixed(0)} 行/s`);
-      }
-      if (r.done) break;
-      await new Promise((resolve) => setImmediate(resolve));
-    }
-    const after = fts.verify(store.db);
-    ready = after.complete;
+    if (!hadTable) log('[索引] fts_bg 不存在，已创建');
+
+    let { max, lag } = readState(store);
+    const hasRows = max > 0;
+    // 初值只看 lag：新行没进索引是高频情况，verify 的低频异常由 worker 事后纠正。
+    ready = hasRows && lag <= LAG_LIMIT;
     store._ftsReady = ready;
-    log(
-      `[索引] FTS 构建${ready ? '完成' : '未完成'} indexed=${after.indexed}/${after.messages} 用时 ${(
-        (Date.now() - started) / 1000
-      ).toFixed(1)}s`
-    );
-    if (ready) schedule(store, log, batch);
+    if (hasRows) {
+      log(`[索引] ${ready ? 'FTS 已就绪' : 'FTS 未就绪'} lag=${lag}`);
+    } else {
+      log('[索引] 空库，FTS 待建');
+    }
+    schedule(store, log, batch);
+
+    if (lag > 0) {
+      const started = Date.now();
+      let total = 0;
+      let lastPrint = 0;
+      while (!stopped) {
+        const r = fts.buildStep(store.db, { batch });
+        total += r.rows;
+        if (total - lastPrint >= 200000) {
+          lastPrint = total;
+          const sec = (Date.now() - started) / 1000;
+          log(
+            `[索引] FTS 构建 ${total} 行 ${sec.toFixed(1)}s ${(total / Math.max(sec, 0.001)).toFixed(0)} 行/s`
+          );
+        }
+        if (r.done) break;
+        await new Promise((resolve) => setImmediate(resolve));
+      }
+      ({ lag } = readState(store));
+      ready = !bad && lag <= LAG_LIMIT;
+      store._ftsReady = ready;
+      const took = ((Date.now() - started) / 1000).toFixed(1);
+      log(`[索引] FTS 构建${ready ? '完成' : '未完成'} lag=${lag} 用时 ${took}s`);
+    }
+
+    // 异步确认：不 await，verify 不在启动关键路径上。
+    verifyInWorker(store.path)
+      .then((r) => {
+        if (!r || !r.ok) {
+          log(`[索引] verify 失败，保持当前状态：${(r && r.error) || 'unknown'}`);
+          return;
+        }
+        // indexed !== expected 才是真坏（孤儿/缺行）；只有 lag 说明新行还在写入。
+        if (!r.table || r.indexed !== r.expected) {
+          bad = true;
+          ready = false;
+          store._ftsReady = false;
+          log(
+            `[索引] verify 不完整 indexed=${r.indexed} expected=${r.expected} messages=${r.messages}，回退慢路径`
+          );
+        } else if (!bad) {
+          ready = r.lag <= LAG_LIMIT;
+          store._ftsReady = ready;
+        }
+        log(`[索引] verify ${r.ms}ms indexed=${r.indexed} messages=${r.messages}`);
+      })
+      .catch((err) => log(`[索引] verify 失败，保持当前状态：${err.message}`));
   } catch (err) {
     log(`[索引] FTS 构建失败：${err.message}`);
   } finally {

@@ -40,6 +40,12 @@ function startWatchdog(file, { dbPath } = {}) {
     const phaseBuf = new SharedArrayBuffer(PHASE_BYTES);
     const i32 = new Int32Array(phaseBuf);
     const f64 = new Float64Array(phaseBuf);
+    // 观测：卡住时正在处理的请求 + 距上次 /api/stats 完成多久。worker 只读。
+    const statusBuf = new SharedArrayBuffer(512);
+    const statusI32 = new Int32Array(statusBuf);
+    const statusF64 = new Float64Array(statusBuf);
+    const statusBytes = new Uint8Array(statusBuf);
+    const statusEncoder = new TextEncoder();
     sink = { i32, f64 };
 
     const worker = new Worker(path.join(__dirname, 'watchdog-worker.js'), {
@@ -47,6 +53,8 @@ function startWatchdog(file, { dbPath } = {}) {
         hb,
         pathBuf,
         phaseBuf,
+        statusBuf,
+        appStart: Date.now() - Math.round(process.uptime() * 1000),
         file,
         pid: process.pid,
         dbPath: dbPath || '',
@@ -73,6 +81,31 @@ function startWatchdog(file, { dbPath } = {}) {
           view[0] = bytes.length & 0xff;
           view[1] = (bytes.length >> 8) & 0xff;
           view.set(bytes, 2);
+        } catch {
+          /* ignore */
+        }
+      },
+      setInflight(url, startedAt) {
+        try {
+          const bytes = statusEncoder.encode(String(url || '').slice(0, 240));
+          statusBytes.set(bytes, 24);
+          statusI32[4] = bytes.length;
+          statusF64[0] = startedAt || Date.now();
+        } catch {
+          /* ignore */
+        }
+      },
+      clearInflight() {
+        try {
+          statusI32[4] = 0;
+          statusF64[0] = 0;
+        } catch {
+          /* ignore */
+        }
+      },
+      setStatsDone() {
+        try {
+          statusF64[1] = Date.now();
         } catch {
           /* ignore */
         }

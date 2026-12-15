@@ -8,6 +8,10 @@ const counter = new Int32Array(workerData.hb);
 const pathView = new Uint8Array(workerData.pathBuf);
 const i32 = new Int32Array(workerData.phaseBuf);
 const f64 = new Float64Array(workerData.phaseBuf);
+const statusI32 = workerData.statusBuf ? new Int32Array(workerData.statusBuf) : null;
+const statusF64 = workerData.statusBuf ? new Float64Array(workerData.statusBuf) : null;
+const statusBytes = workerData.statusBuf ? new Uint8Array(workerData.statusBuf) : null;
+const appStart = workerData.appStart || Date.now();
 const file = workerData.file;
 const pid = workerData.pid;
 const dbPath = workerData.dbPath;
@@ -24,6 +28,21 @@ let frozenSince = 0;
 let dumped = false;
 let probed = false;
 let stillAt = 0;
+
+function readInflight() {
+  try {
+    if (!statusI32 || !statusF64 || !statusBytes) return 'inflight=?';
+    const len = statusI32[4] | 0;
+    const statsAt = statusF64[1];
+    const sinceStats = statsAt ? `${Date.now() - statsAt}ms` : '?';
+    const uptime = `${Math.round((Date.now() - appStart) / 1000)}s`;
+    if (!len) return `inflight=empty uptime=${uptime} since_stats=${sinceStats}`;
+    const url = Buffer.from(statusBytes.subarray(24, 24 + len)).toString('utf8');
+    return `inflight=${url} age=${Date.now() - statusF64[0]}ms uptime=${uptime} since_stats=${sinceStats}`;
+  } catch {
+    return 'inflight=?';
+  }
+}
 
 function readPath() {
   try {
@@ -135,7 +154,9 @@ const timer = setInterval(() => {
     frozenSince = now - gap;
     stillAt = now;
     dumped = true;
-    write(`freeze-begin pid=${pid} gap=${gap}ms last=${readPath()} phases=${dumpPhases(8)}`);
+    write(
+      `freeze-begin pid=${pid} gap=${gap}ms last=${readPath()} ${readInflight()} phases=${dumpPhases(8)}`
+    );
   }
   if (gap >= 5000 && !probed) {
     probed = true;

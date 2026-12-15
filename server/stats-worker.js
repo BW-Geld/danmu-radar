@@ -1,4 +1,4 @@
-﻿'use strict';
+'use strict';
 
 /**
  * 统计 worker：只读打开数据库，算完把结果发回主线程。
@@ -42,6 +42,7 @@ try {
       dbBytes: size + walSize,
       impl: 'split',
       durMs: a.ms + b.ms + c.ms + t.ms,
+      segMs: { total: a.ms, users: b.ms, minmax: c.ms, today: t.ms },
     };
   } else {
     const m = timed(() =>
@@ -59,6 +60,7 @@ try {
       dbBytes: size + walSize,
       impl: 'merged',
       durMs: m.ms + t.ms,
+      segMs: { all: m.ms, today: t.ms },
     };
   }
   parentPort.postMessage({ ok: true, stats: out });

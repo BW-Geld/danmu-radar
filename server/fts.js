@@ -157,6 +157,13 @@ function deleteIds(db, ids) {
 function buildStep(db, { batch = 5000 } = {}) {
   const started = Date.now();
   const last = Number(metaGet(db, LAST_ID_KEY) || 0);
+  // docsize 按 rowid 覆盖、倒排索引追加词项：索引比游标还新时继续插会重复叠词项。
+  const docMax = Number(db.prepare(`SELECT COALESCE(MAX(rowid),0) m FROM ${TABLE}_docsize`).get().m);
+  if (docMax > last) {
+    throw new Error(
+      `索引超前于游标（docMax=${docMax} last=${last}），继续插入会产生重复词项，请 --rebuild`
+    );
+  }
   const rows = db
     .prepare('SELECT id, ntxt FROM messages WHERE id > ? ORDER BY id LIMIT ?')
     .all(last, batch);
@@ -195,6 +202,7 @@ function integrityCheck(db) {
 
 /** 校验：总行数相等 + last_id 之后没有漏行 + docsize 等于 last_id 之前的行数。 */
 function verify(db) {
+  const table = tableExists(db);
   const messages = Number(db.prepare('SELECT COUNT(*) c FROM messages').get().c);
   const indexed = docCount(db);
   let lastId = 0;
@@ -207,9 +215,26 @@ function verify(db) {
   } catch {
     /* 空库还没有 meta/messages 时按不完整处理 */
   }
+  // 表不存在时 docCount 返回 0，空的 messages 会让下面的等式全部成立；
+  // 必须单列条件，否则空库会被判成「已就绪」。
   const complete =
-    maxId <= lastId && indexed >= 0 && indexed === expected && expected === messages;
-  return { messages, indexed, lastId, maxId, expected, complete, ok: messages === indexed && complete };
+    table && maxId <= lastId && indexed >= 0 && indexed === expected && expected === messages;
+  const orphans = Math.max(0, indexed - expected);
+  // lag 只表示 last_id 之后还有没索引的新行，判不出「中间缺行」；
+  // 完备性必须看 indexed === expected === messages。
+  const lag = Math.max(0, messages - expected);
+  return {
+    messages,
+    indexed,
+    lastId,
+    maxId,
+    expected,
+    table,
+    orphans,
+    lag,
+    complete,
+    ok: table && messages === indexed && complete,
+  };
 }
 
 module.exports = {

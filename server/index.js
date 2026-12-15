@@ -30,11 +30,64 @@ const startupGuard = require('./startup-guard');
 const timing = require('./timing');
 const { startWatchdog, phase } = require('./watchdog');
 const { PH } = require('./phases');
+const { monitorEventLoopDelay } = require('node:perf_hooks');
+
+// ---- 0.7.1 观测：只记录，不改行为 ----
+// stdout/stderr 在 Windows 上指向文件时是同步写；慢写会让整个事件循环停住。
+const rawLog = console.log.bind(console);
+const rawWarn = console.warn.bind(console);
+const rawErr = console.error.bind(console);
+function wrapConsole(raw, tag) {
+  return (...args) => {
+    const t = Date.now();
+    raw(...args);
+    const ms = Date.now() - t;
+    if (ms > 200) raw(`[log慢] ${tag} ${ms}ms`);
+  };
+}
+console.log = wrapConsole(rawLog, 'stdout');
+console.warn = wrapConsole(rawWarn, 'stderr');
+console.error = wrapConsole(rawErr, 'stderr');
+
+// 事件循环延迟：max 也跳 10s = 主线程被占；max 几十 ms = 进程在等 I/O。
+const eld = monitorEventLoopDelay({ resolution: 10 });
+eld.enable();
+setInterval(() => {
+  const m = process.memoryUsage();
+  rawLog(
+    `[eld] p50=${(eld.percentile(50) / 1e6).toFixed(1)} p99=${(eld.percentile(99) / 1e6).toFixed(1)} max=${(eld.max / 1e6).toFixed(0)}ms heap=${(m.heapUsed / 1048576).toFixed(0)}MB`
+  );
+  eld.reset();
+}, 60000).unref();
 
 const HOST = process.env.DANMU_HOST || '127.0.0.1';
 const PORT = Number(process.env.DANMU_PORT || 7788);
 const ROOT = path.join(__dirname, '..');
 const WEB = path.join(ROOT, 'web');
+
+// 兜底：采集型服务不能让一次请求的异常带走整个进程。
+// 未处理的 Promise 失败只记堆栈（通常是单个请求/单个 worker 的失败）；
+// 未捕获异常记完整堆栈后退出，交给看门狗重启——带半截状态继续跑更危险。
+let rejectionCount = 0;
+let rejectionWindowAt = Date.now();
+process.on('unhandledRejection', (err) => {
+  console.error('[unhandledRejection]', err && err.stack ? err.stack : err);
+  const now = Date.now();
+  if (now - rejectionWindowAt > 5 * 60 * 1000) {
+    rejectionWindowAt = now;
+    rejectionCount = 0;
+  }
+  rejectionCount += 1;
+  // 单个请求失败只记日志；5 分钟内成片失败说明状态已坏，交给看门狗重启。
+  if (rejectionCount > 20) {
+    console.error(`[unhandledRejection] 5 分钟内 ${rejectionCount} 次，进程退出交由看门狗重启`);
+    setTimeout(() => process.exit(1), 100);
+  }
+});
+process.on('uncaughtException', (err) => {
+  console.error('[uncaughtException]', err && err.stack ? err.stack : err);
+  setTimeout(() => process.exit(1), 100);
+});
 
 const MIME = {
   '.html': 'text/html; charset=utf-8',
@@ -74,6 +127,21 @@ process.on('exit', () => {
 const watchdog = startWatchdog(path.join(startupGuard.dataDir(), 'freeze.log'), {
   dbPath: process.env.DANMU_DB || path.join(startupGuard.dataDir(), 'danmaku.db'),
 });
+
+// 卡住时「谁在飞行中」：只跟踪 /api 请求，SSE 不算。典型情况下 0~1 条。
+const inflight = new Map();
+let inflightSeq = 0;
+function trackStart(p) {
+  const token = ++inflightSeq;
+  const t0 = Date.now();
+  inflight.set(token, { p, t0 });
+  if (inflight.size === 1) watchdog.setInflight(p, t0);
+  return token;
+}
+function trackEnd(token) {
+  if (!inflight.delete(token)) return;
+  if (inflight.size === 0) watchdog.clearInflight();
+}
 timing.logParent();
 timing.mark('before-store');
 const store = new Store();
@@ -977,9 +1045,22 @@ function readBody(req, limit = 1 << 20) {
 
 function serveStatic(req, res, pathname) {
   let rel = pathname === '/' ? '/index.html' : pathname;
-  rel = decodeURIComponent(rel);
-  const full = path.join(WEB, path.normalize(rel).replace(/^([/\\])+/, ''));
-  if (!full.startsWith(WEB)) return json(res, 403, { ok: false, error: 'forbidden' });
+  try {
+    rel = decodeURIComponent(rel);
+    if (rel.includes('\0')) throw new Error('nul byte');
+    if (rel.length > 1024) throw new Error('path too long');
+    if (/(^|[\\/])\.\.([\\/]|$)/.test(rel)) {
+      return json(res, 403, { ok: false, error: 'forbidden' });
+    }
+    rel = path.normalize(rel);
+  } catch {
+    return json(res, 400, { ok: false, error: 'bad path' });
+  }
+  const full = path.join(WEB, rel.replace(/^([/\\])+/, ''));
+  // 不用裸 startsWith：兄弟目录 web2 也会命中 web 前缀。
+  if (full !== WEB && !full.startsWith(WEB + path.sep)) {
+    return json(res, 403, { ok: false, error: 'forbidden' });
+  }
 
   fs.stat(full, (err, st) => {
     if (err || !st.isFile()) {
@@ -990,7 +1071,15 @@ function serveStatic(req, res, pathname) {
       'content-type': MIME[path.extname(full).toLowerCase()] || 'application/octet-stream',
       'cache-control': 'no-cache',
     });
-    fs.createReadStream(full).pipe(res);
+    // 有意取舍：stat 之后、建流之前文件被删，会先发 200 再以空 body 结束；
+    // 这里不为此回绕去重新 stat（会把正常请求也拖慢）。
+    const stream = fs.createReadStream(full);
+    // try/catch 抓不到异步 emit：文件被删/被占用时流上的 error 必须自己接住。
+    stream.on('error', () => {
+      if (!res.headersSent) res.writeHead(500, { 'content-type': 'text/plain; charset=utf-8' });
+      res.end();
+    });
+    stream.pipe(res);
   });
 }
 
@@ -1025,9 +1114,8 @@ async function handleApi(req, res, url) {
     const rooms = roomListFull();
     const roomsMs = Number(process.hrtime.bigint() - tRooms) / 1e6;
     phase(PH.ROOMS_END);
-    if (covMs > 5 || roomsMs > 5) {
-      console.log(`[统计] /api/stats coverage=${covMs.toFixed(1)}ms rooms=${roomsMs.toFixed(1)}ms`);
-    }
+    console.log(`[统计] /api/stats coverage=${covMs.toFixed(1)}ms rooms=${roomsMs.toFixed(1)}ms`);
+    watchdog.setStatsDone();
     return json(res, 200, {
       ok: true,
       ...s,
@@ -2008,6 +2096,15 @@ async function handleApi(req, res, url) {
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
   watchdog.note(req.url);
+  const reqT0 = Date.now();
+  const reqPath = url.pathname;
+  const track =
+    reqPath.startsWith('/api/') && reqPath !== '/api/stream' ? trackStart(reqPath) : 0;
+  res.on('close', () => {
+    if (track) trackEnd(track);
+    const ms = Date.now() - reqT0;
+    if (ms > 500 && reqPath.startsWith('/api/')) rawLog(`[慢请求] ${reqPath} ${ms}ms`);
+  });
 
   res.setHeader('access-control-allow-origin', '*');
   res.setHeader('access-control-allow-headers', 'content-type');
@@ -2054,8 +2151,22 @@ const server = http.createServer(async (req, res) => {
 
   // 共享文案字典：Node 和浏览器用同一份，保证 lint 检查的和页面显示的是同一个东西
   if (url.pathname === '/copy.js') {
-    res.writeHead(200, { 'content-type': 'text/javascript; charset=utf-8', 'cache-control': 'no-cache' });
-    return fs.createReadStream(path.join(ROOT, 'shared', 'copy.js')).pipe(res);
+    try {
+      const stream = fs.createReadStream(path.join(ROOT, 'shared', 'copy.js'));
+      stream.on('error', () => {
+        if (!res.headersSent) res.writeHead(500, { 'content-type': 'text/plain; charset=utf-8' });
+        res.end();
+      });
+      // 等 open 成功再写 200：createReadStream 的失败是异步 emit 的，
+      // 先 writeHead 会把「文件不存在」伪装成 200 + 空 body。
+      stream.once('open', () => {
+        res.writeHead(200, { 'content-type': 'text/javascript; charset=utf-8', 'cache-control': 'no-cache' });
+        stream.pipe(res);
+      });
+      return;
+    } catch {
+      return json(res, 500, { ok: false, error: 'copy.js missing' });
+    }
   }
 
   serveStatic(req, res, url.pathname);
@@ -2787,7 +2898,10 @@ server.listen(PORT, HOST, async () => {
   // 后台续建 FTS（默认开，DANMU_FTS_BUILD=0 跳过）；不 await，构建期间检索继续走旧路径。
   ftsService.start(store, { log: (m) => console.warn(m) });
   // 周期性 WAL 回收：建索引/导入/清理会留下几百 MB WAL，靠 close 时一次 TRUNCATE 不够。
-  const walTimer = setInterval(() => {
+  // 观测开关：DANMU_CKPT=0 时完全不 spawn（不是只打日志）。
+  const ckptDisabled = process.env.DANMU_CKPT === '0';
+  if (ckptDisabled) console.log('[维护] ckpt worker 已禁用（DANMU_CKPT=0）');
+  const walTimer = ckptDisabled ? null : setInterval(() => {
     if (maintenanceBusy || floodBusy || statsService.isBusy() || ckptService.isBusy()) return;
     ckptService
       .run({ dbPath: store.path })
@@ -2807,7 +2921,7 @@ server.listen(PORT, HOST, async () => {
       })
       .catch((err) => console.warn(`[维护] wal checkpoint 失败：${err.message}`));
   }, 10 * 1000);
-  walTimer.unref?.();
+  walTimer?.unref?.();
   console.log('');
   console.log('  弹幕雷达 · 斗鱼弹幕统计工具');
   console.log(`  ▶ http://${HOST}:${PORT}`);

@@ -14,6 +14,9 @@ function isBusy() {
 function run({ dbPath, timeoutMs = 120000 } = {}) {
   if (busy) return Promise.resolve({ skipped: 'busy' });
   busy = true;
+  const beganAt = Date.now();
+  const beginIso = new Date(beganAt).toISOString();
+  console.log(`[ckpt] begin at=${beginIso}`);
   return new Promise((resolve) => {
     const t0 = Date.now();
     let done = false;
@@ -21,6 +24,10 @@ function run({ dbPath, timeoutMs = 120000 } = {}) {
       if (done) return;
       done = true;
       busy = false;
+      const r = (out && out.result) || {};
+      console.log(
+        `[ckpt] end at=${new Date().toISOString()} begin=${beginIso} 耗时=${Date.now() - beganAt}ms busy=${r.busy == null ? '?' : r.busy} log=${r.log == null ? '?' : r.log} checkpointed=${r.checkpointed == null ? '?' : r.checkpointed}`
+      );
       resolve(out);
     };
     let w;

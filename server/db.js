@@ -210,6 +210,58 @@ CREATE TABLE IF NOT EXISTS highlights (
 CREATE INDEX IF NOT EXISTS idx_hl_start ON highlights(start_ms);
 `;
 
+function installSlowProbe(db) {
+  // 只记写语句：SELECT/SCAN 由既有 phase 计时覆盖。>200ms 说明在等锁或磁盘。
+  const isWrite = (sql) =>
+    /^\s*(insert|update|delete|replace|begin|commit|rollback|create|drop|alter|vacuum)\b/i.test(
+      String(sql)
+    );
+  const slow = (ms, sql) => {
+    if (ms > 200 && isWrite(sql)) {
+      console.warn(`[写慢] ${ms}ms sql=${String(sql).replace(/\s+/g, ' ').slice(0, 180)}`);
+    }
+  };
+  return new Proxy(db, {
+    get(t, p) {
+      const v = Reflect.get(t, p);
+      if (p === 'exec') {
+        return (sql) => {
+          const t0 = Date.now();
+          try {
+            return v.call(t, sql);
+          } finally {
+            slow(Date.now() - t0, sql);
+          }
+        };
+      }
+      if (p === 'prepare') {
+        return (sql) => {
+          const st = v.call(t, sql);
+          return new Proxy(st, {
+            get(s, q) {
+              const w = Reflect.get(s, q);
+              if (q === 'run') {
+                return (...a) => {
+                  const t0 = Date.now();
+                  try {
+                    return w.apply(s, a);
+                  } finally {
+                    slow(Date.now() - t0, sql);
+                  }
+                };
+              }
+              if (typeof w === 'function') return w.bind(s);
+              return w;
+            },
+          });
+        };
+      }
+      if (typeof v === 'function') return v.bind(t);
+      return v;
+    },
+  });
+}
+
 function open(dbPath = DB_PATH, { readOnly = false } = {}) {
   fs.mkdirSync(path.dirname(dbPath), { recursive: true });
   const db = readOnly ? new DatabaseSync(dbPath, { readOnly: true }) : new DatabaseSync(dbPath);
@@ -419,6 +471,7 @@ class Store {
     this.path = dbPath;
     this.readOnly = readOnly;
     this.db = open(dbPath, { readOnly });
+    if (!readOnly) this.db = installSlowProbe(this.db);
     this._cache = new Map();
     // 用户聚合缓存：/api/users 的 GROUP BY uid 全表扫一次约 3 秒，缓存后按昵称筛选在内存里做。
     this._userIndex = null;
@@ -1349,8 +1402,12 @@ class Store {
    */
   buildHits(terms, { rid, from, to, cap = SEARCH_HITS_CAP, ftsMatch = null, append = false } = {}) {
     const list = (terms || []).map(String).filter((t) => t);
-    const cols =
-      'id, rid, room_name, uid, nn, txt, ntxt, stem, cst, level, bnn, bl, brid, kind, source';
+    // 窄表：不搬 txt/room_name，展示行最后按 id 回 messages 只取 <=80 条。
+    // g/len 在建表时算一次，分组/样本就不用再碰宽列。
+    const HIT_SELECT =
+      "id, rid, uid, nn, ntxt, COALESCE(NULLIF(stem, ''), txt) AS g, LENGTH(txt) AS len, cst, level, bnn, bl, brid, kind, source";
+    const HIT_COLS =
+      'id, rid, uid, nn, ntxt, g, len, cst, level, bnn, bl, brid, kind, source';
     if (append) {
       // 把第二路（共现）直接并进已有的 hits1，避免把 76k 精确/同义行重新物化一遍。
       // 用 id NOT IN + 索引去重：同一条弹幕可能同时命中精确词和共现词，不能计数两次。
@@ -1377,8 +1434,8 @@ class Store {
         bind.push(Number(to));
       }
       cond.push('id NOT IN (SELECT id FROM hits)');
-      const sql = `INSERT INTO hits (${cols})
-        SELECT ${cols} FROM messages WHERE ${cond.join(' AND ')} LIMIT ${Number(cap) + 1}`;
+      const sql = `INSERT INTO hits (${HIT_COLS})
+        SELECT ${HIT_SELECT} FROM messages WHERE ${cond.join(' AND ')} LIMIT ${Number(cap) + 1}`;
       this.db.prepare(sql).run(...bind);
       // searchHits 的 ORDER BY cst DESC, id DESC LIMIT 需要这条索引，否则每次都全量排序。
       const n = Number(this.db.prepare('SELECT COUNT(*) AS c FROM hits').get().c) || 0;
@@ -1392,8 +1449,6 @@ class Store {
     // 拿到候选后再在 temp.hits 上跑原来的 instr 互斥判断。
     // 注意不能用 instr 的 OR 分支混进同一条 SQL：EXPLAIN 会退化成 SCAN messages。
     if (ftsMatch && list.length) {
-      const cols =
-        'id, rid, room_name, uid, nn, txt, ntxt, stem, cst, level, bnn, bl, brid, kind, source';
       const cond = ['id IN (SELECT rowid FROM fts_bg WHERE fts_bg MATCH ?)'];
       const bind = [String(ftsMatch)];
       if (rid) {
@@ -1409,7 +1464,7 @@ class Store {
         bind.push(Number(to));
       }
       const sql = `CREATE TEMP TABLE hits AS
-        SELECT ${cols}
+        SELECT ${HIT_SELECT}
         FROM messages WHERE ${cond.join(' AND ')} LIMIT ${Number(cap) + 1}`;
       this.db.prepare(sql).run(...bind);
     } else {
@@ -1433,7 +1488,7 @@ class Store {
       this.db
         .prepare(
           `CREATE TEMP TABLE hits AS
-           SELECT id, rid, room_name, uid, nn, txt, ntxt, stem, cst, level, bnn, bl, brid, kind, source
+           SELECT ${HIT_SELECT}
            FROM messages WHERE ${where.join(' AND ')} LIMIT ${Number(cap) + 1}`
         )
         .run(...args);
@@ -1477,8 +1532,52 @@ class Store {
     const sql =
       `SELECT id, rid, room_name, uid, nn, txt, cst, level, bnn, bl, brid, kind, source
        FROM messages WHERE ${where.join(' AND ')}
-       ORDER BY cst DESC LIMIT ? OFFSET ?`;
+       ORDER BY cst DESC, id DESC LIMIT ? OFFSET ?`;
     args.push(Math.min(Number(limit) || 300, Number(cap) || 2000), Number(offset) || 0);
+    return this.db.prepare(sql).all(...args);
+  }
+
+  /**
+   * 共现挖掘的取样：只按 (cst, id) 全序取，和展示行怎么排无关。
+   * 有物化表时从 hits 取（已带查询词/rid/from/to 过滤）；没有就回 messages 用同一条件。
+   */
+  sampleHits(rid, n = 15, { terms = [], from, to, useHits = false } = {}) {
+    const lim = Math.max(1, Math.min(Number(n) || 15, 200));
+    const useRid = Number(rid) || 0;
+    // useHits 必须由调用方明确给出：非 v2 路径不会重建 hits，
+    // 表里可能还留着上一条查询的命中，误用会让共现词和 total 串到别的词上。
+    if (useHits) {
+      try {
+        const sql = `SELECT id, rid, cst FROM hits${useRid ? ' WHERE rid = ?' : ''} ORDER BY cst DESC, id DESC LIMIT ?`;
+        return useRid ? this.db.prepare(sql).all(useRid, lim) : this.db.prepare(sql).all(lim);
+      } catch {
+        /* 没有 hits 表就退回 messages */
+      }
+    }
+    const where = [];
+    const args = [];
+    // 必须带查询词：只按房间/时间取最新 15 条会把共现窗口挪到与搜索无关的弹幕上，
+    // 不同词会挖出同一批共现词（实测 total 全一样）。
+    const clauses = terms.map(() => 'instr(ntxt, ?) > 0');
+    for (const t of terms) args.push(String(t));
+    if (clauses.length) where.push(`(${clauses.join(' OR ')})`);
+    if (useRid) {
+      where.push('rid = ?');
+      args.push(useRid);
+    }
+    if (from) {
+      where.push('cst >= ?');
+      args.push(Number(from));
+    }
+    if (to) {
+      where.push('cst <= ?');
+      args.push(Number(to));
+    }
+    args.push(lim);
+    const sql =
+      `SELECT id, rid, cst FROM messages` +
+      `${where.length ? ' WHERE ' + where.join(' AND ') : ''}` +
+      ' ORDER BY cst DESC, id DESC LIMIT ?';
     return this.db.prepare(sql).all(...args);
   }
 
@@ -1511,26 +1610,41 @@ class Store {
    * 对齐 idx_msg_cst 反向扫的 rowid 顺序）。
    */
   searchHits({ limit = 300, offset = 0, cap = 2000 } = {}) {
-    return this.db
+    const rows = this.db
       .prepare(
-        `SELECT id, rid, room_name, uid, nn, txt, cst, level, bnn, bl, brid, kind, source
+        `SELECT id, rid, uid, nn, cst, level, bnn, bl, brid, kind, source
          FROM hits ORDER BY cst DESC, id DESC LIMIT ? OFFSET ?`
       )
       .all(Math.min(Number(limit) || 300, Number(cap) || 2000), Number(offset) || 0);
+    if (!rows.length) return rows;
+    // 窄表只搬 id；最终展示行（<=600）再回 messages 取原文/房间名。
+    const ids = [...new Set(rows.map((r) => r.id))];
+    const marks = ids.map(() => '?').join(',');
+    const detail = new Map();
+    const rs = this.db
+      .prepare(`SELECT id, txt, room_name FROM messages WHERE id IN (${marks})`)
+      .all(...ids);
+    for (const r of rs) detail.set(String(r.id), r);
+    return rows.map((r) => {
+      const d = detail.get(String(r.id)) || {};
+      return { ...r, txt: d.txt == null ? '' : d.txt, room_name: d.room_name || '' };
+    });
   }
 
   /**
    * 按句子聚合召回结果：同一句话（stem 相同）只出一行，带上「多少条 / 多少人 / 首末时间」。
    * 弹幕潮里 24 个人刷同一句，逐条列出来没有信息量——列表该按句收敛，证据再展开。
    */
-  groupByTerms(terms, { rid, from, to, limit = 40, hits = false } = {}) {
+  groupByTerms(terms, { rid, from, to, limit = 40, hits = false, counts = null } = {}) {
     if (!hits && !terms.length) return [];
+    const needCounts = !!counts;
     const where = [];
     const args = [];
     const source = hits ? 'hits' : 'messages';
     if (hits) {
-      // buildHits 不过滤 kind（与 searchMessages 一致）；分组只要聊天弹幕，在这里补。
-      where.push("kind = 'chat'");
+      // 计数要覆盖 hits 里所有 kind（与 countSearchTerms 一致）；分组只要聊天弹幕。
+      // 两者在同一次扫描里完成，计数在 JS 里先累加，再对非 chat 行跳过分组。
+      if (!needCounts) where.push("kind = 'chat'");
     } else {
       where.push(`(${terms.map(() => 'instr(ntxt, ?) > 0').join(' OR ')})`);
       for (const t of terms) args.push(String(t));
@@ -1549,15 +1663,25 @@ class Store {
       }
     }
     // 组 = 房间 + 说法。同一句话在两个房间刷，分别成行，统计不混。
-    // 一次窄扫描 + JS 归并：只搬 rid/g/uid/cst/id/len，最后按 id 回取最多 80 行。
+    // 一次窄扫描 + JS 归并：hits 只搬 rid/g/uid/cst/id/len；计数时再加 ntxt/kind。
+    const cols = hits
+      ? `rid, g, uid, cst, id, len${needCounts ? ', ntxt, kind' : ''}`
+      : `rid, COALESCE(NULLIF(stem, ''), txt) AS g, uid, cst, id, LENGTH(txt) AS len`;
     const rows = this.db
       .prepare(
-        `SELECT rid, COALESCE(NULLIF(stem, ''), txt) AS g, uid, cst, id, LENGTH(txt) AS len
-         FROM ${source} WHERE ${where.join(' AND ')}`
+        `SELECT ${cols} FROM ${source}${where.length ? ` WHERE ${where.join(' AND ')}` : ''}`
       )
       .all(...args);
+    const cnt = needCounts ? { exact: 0, synonym: 0, cooccur: 0 } : null;
     const acc = new Map();
     for (const r of rows) {
+      if (needCounts) {
+        const nt = String(r.ntxt == null ? '' : r.ntxt);
+        if (nt.includes(counts.exact)) cnt.exact++;
+        else if (counts.synonyms.some((t) => nt.includes(t))) cnt.synonym++;
+        else if (counts.cooccur.some((t) => nt.includes(t))) cnt.cooccur++;
+        if (hits && r.kind !== 'chat') continue;
+      }
       const k = `${r.rid}\u0000${r.g}`;
       let a = acc.get(k);
       if (!a) {
@@ -1589,11 +1713,11 @@ class Store {
     if (ids.length) {
       const marks = ids.map(() => '?').join(',');
       const rs = this.db
-        .prepare(`SELECT id, room_name, uid, nn, txt, cst, level, bnn, bl, source FROM ${source} WHERE id IN (${marks})`)
+        .prepare(`SELECT id, room_name, uid, nn, txt, cst, level, bnn, bl, source FROM messages WHERE id IN (${marks})`)
         .all(...ids);
       for (const r of rs) detail.set(String(r.id), r);
     }
-    return top.map((g) => {
+    const mapped = top.map((g) => {
       const sample = detail.get(String(g.sampleId)) || { txt: g.g, cst: g.f, rid: g.rid };
       const first = detail.get(String(g.firstId)) || sample;
       return {
@@ -1620,6 +1744,7 @@ class Store {
         firstRoom: first.room_name || sample.room_name || '',
       };
     });
+    return needCounts ? { counts: cnt, groups: mapped } : mapped;
   }
 
   /** 某句话是哪些人在发：按人聚合，给「重复」一个可核对的下钻。 */
