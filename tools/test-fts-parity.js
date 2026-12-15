@@ -11,6 +11,10 @@
  */
 
 const path = require('path');
+// 对拍只比较 FTS 与 instr 的底层结果；占比闸门只在 FTS 路径生效，
+// 这里显式关闭，避免闸门差异盖住真正的 FTS 回归。闸门由 test-cooc-sampling 覆盖。
+if (!process.env.DANMU_COOC_MAX_SHARE) process.env.DANMU_COOC_MAX_SHARE = '1';
+if (!process.env.DANMU_COOC_MAX_HITS) process.env.DANMU_COOC_MAX_HITS = '999999999';
 const { Store } = require('../server/db');
 const analysis = require('../server/analysis');
 

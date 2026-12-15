@@ -9,7 +9,9 @@ const CSV_HEAD = ['时间', '房间', 'UID', '昵称', '等级', '粉丝牌', '�
 
 function csvCell(v) {
   const s = String(v == null ? '' : v);
-  return /[",\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+  // 表格软件会把 = + - @ 开头的单元格当公式执行；Excel 里前置单引号是纯文本。
+  const safe = /^[=+\-@\t\r]/.test(s) ? `'${s}` : s;
+  return /[",\r\n]/.test(safe) ? `"${safe.replace(/"/g, '""')}"` : safe;
 }
 
 function csvLine(r) {

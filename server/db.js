@@ -37,6 +37,11 @@ const SAMPLE_MAX = 200;
  * 比「匿名包和实名包对不上、同一条算两次」轻得多。
  */
 function messageKey(r) {
+  // 录播条目自带稳定 ID（ext）；统一按 ext 去重，同一秒同一句、不同用户也不会互相顶掉。
+  if (r.ext) {
+    const raw = `${r.rid}|${r.ext}|${r.txt}`;
+    return crypto.createHash('sha1').update(raw).digest('base64url').slice(0, 22);
+  }
   // cstRaw 只给被时钟钳制过的消息用：入库时间仍是钳制后的 cst，
   // 但补发重放的指纹必须和第一次到达时一致。
   const raw = `${r.rid}|${r.cstRaw != null ? r.cstRaw : r.cst}|${r.kind || 'chat'}|${r.txt}|${r.gfid || ''}`;
@@ -351,7 +356,7 @@ function migrateHkeyV2(db) {
   const hasMeta = db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='meta'").get();
   if (!hasMeta) return 0;
 
-  const rows = db.prepare('SELECT id, rid, uid, cst, kind, txt, gfid FROM messages').all();
+  const rows = db.prepare('SELECT id, rid, uid, cst, kind, txt, gfid, ext FROM messages').all();
   const upd = db.prepare('UPDATE messages SET hkey = ? WHERE id = ?');
 
   db.exec('DROP INDEX IF EXISTS idx_msg_hkey');
@@ -379,7 +384,7 @@ function migrateDedupe(db) {
   const hasMeta = db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='meta'").get();
   if (!hasMeta) return;
 
-  const rows = db.prepare('SELECT id, rid, uid, cst, kind, txt, gfid FROM messages WHERE hkey IS NULL').all();
+  const rows = db.prepare('SELECT id, rid, uid, cst, kind, txt, gfid, ext FROM messages WHERE hkey IS NULL').all();
   if (rows.length) {
     const upd = db.prepare('UPDATE messages SET hkey = ? WHERE id = ?');
     db.exec('BEGIN IMMEDIATE');
@@ -653,12 +658,19 @@ class Store {
   deleteRoomData(rid) {
     const id = Number(rid);
     let removed = 0;
+    const hasFts = fts.tableExists(this.db);
     this.db.exec('BEGIN IMMEDIATE');
     try {
+      if (hasFts) {
+        this.stmt(
+          'DELETE FROM fts_bg WHERE rowid IN (SELECT id FROM messages WHERE rid = ?)'
+        ).run(id);
+      }
       removed = Number(this.stmt('DELETE FROM messages WHERE rid = ?').run(id).changes) || 0;
       this.stmt('DELETE FROM dupes WHERE rid = ?').run(id);
       this.stmt('DELETE FROM gaps WHERE rid = ?').run(id);
       this.stmt('DELETE FROM flood_events WHERE rid = ?').run(id);
+      this.stmt('DELETE FROM highlights WHERE rid = ?').run(id);
       this.stmt('DELETE FROM rooms WHERE rid = ?').run(id);
       this.db.exec('COMMIT');
     } catch (err) {
@@ -890,27 +902,32 @@ class Store {
         const win = probe.get(c.rid, c.ntxt, start, start + windowMs);
         probeTimes.push(Number(process.hrtime.bigint() - p0) / 1e6);
         if (!win || win.c < minCount || win.u < minUsers) continue;
-        const gk = `${c.rid}|${c.ntxt}`;
-        const arr = hits.get(gk) || [];
+        let byPhrase = hits.get(c.rid);
+        if (!byPhrase) {
+          byPhrase = new Map();
+          hits.set(c.rid, byPhrase);
+        }
+        const arr = byPhrase.get(c.ntxt) || [];
         arr.push({ s: Number(win.f), e: Number(win.t) + 1 });
-        hits.set(gk, arr);
+        byPhrase.set(c.ntxt, arr);
       }
     }
     const probeMs = Number(process.hrtime.bigint() - probe0) / 1e6;
     phase(PH.F_PROBE, Math.round(probeMs));
 
     const events = [];
-    for (const [gk, wins] of hits) {
-      const [r, phrase] = gk.split('|');
-      wins.sort((a, b) => a.s - b.s);
-      const merged = [];
-      for (const w of wins) {
-        const last = merged[merged.length - 1];
-        if (last && w.s - last.e <= gapMs && Math.max(last.e, w.e) - last.s <= maxDurMs) {
-          last.e = Math.max(last.e, w.e);
-        } else merged.push({ s: w.s, e: w.e });
+    for (const [ridNum, byPhrase] of hits) {
+      for (const [phrase, wins] of byPhrase) {
+        wins.sort((a, b) => a.s - b.s);
+        const merged = [];
+        for (const w of wins) {
+          const last = merged[merged.length - 1];
+          if (last && w.s - last.e <= gapMs && Math.max(last.e, w.e) - last.s <= maxDurMs) {
+            last.e = Math.max(last.e, w.e);
+          } else merged.push({ s: w.s, e: w.e });
+        }
+        for (const m of merged) events.push({ rid: Number(ridNum), phrase, s: m.s, e: m.e });
       }
-      for (const m of merged) events.push({ rid: Number(r), phrase, s: m.s, e: m.e });
     }
 
     const sorted = probeTimes.slice().sort((a, b) => a - b);
@@ -945,13 +962,6 @@ class Store {
        ORDER BY cst ASC, id ASC LIMIT 1`
     );
 
-    // 无条件清掉扫描窗口内的旧事件：不能只清「scanFrom 之后还有弹幕的 rid」。
-    const del0 = process.hrtime.bigint();
-    if (rid) this.db.prepare('DELETE FROM flood_events WHERE event_start >= ? AND rid = ?').run(scanFrom, Number(rid));
-    else this.db.prepare('DELETE FROM flood_events WHERE event_start >= ?').run(scanFrom);
-    const delMs = Number(process.hrtime.bigint() - del0) / 1e6;
-    phase(PH.F_APPLY_DELETE, Math.round(delMs));
-
     const ins = this.stmt(
       `INSERT OR REPLACE INTO flood_events
         (rid, event_start, phrase, stem, room_name, msg_count, user_count, dur_ms, topic, first_uid, first_nn, first_at, updated_at)
@@ -961,9 +971,16 @@ class Store {
     for (const r of this.db.prepare('SELECT rid, name FROM rooms').all()) roomName.set(Number(r.rid), r.name);
 
     let n = 0;
+    let delMs = 0;
     const f0 = process.hrtime.bigint();
     this.exec('BEGIN IMMEDIATE');
     try {
+      // 删旧事件和写新事件必须同一事务：中途失败回滚时旧事件还在，不会出现空窗。
+      const del0 = process.hrtime.bigint();
+      if (rid) this.db.prepare('DELETE FROM flood_events WHERE event_start >= ? AND rid = ?').run(scanFrom, Number(rid));
+      else this.db.prepare('DELETE FROM flood_events WHERE event_start >= ?').run(scanFrom);
+      delMs = Number(process.hrtime.bigint() - del0) / 1e6;
+      phase(PH.F_APPLY_DELETE, Math.round(delMs));
       for (const ev of events) {
         const s = stat.get(ev.rid, ev.phrase, ev.s, ev.e);
         if (!s || s.c < minCount) continue;
@@ -1154,17 +1171,18 @@ class Store {
 
   /**
    * 有效采集时间 = 跨度 − 缺口，画像的分母要用这个。
-   * known 可传 { first, last, total }：画像开头已经用 userTotals 扫过一遍，
-   * 再为了 MIN/MAX/COUNT 重扫全表纯属浪费（实测占画像 170ms）。
+   * known 可传 stats 快照的 chat 口径字段 { chatFirst, chatLast, chatTotal }：
+   * 无筛选时直接用快照，不再为了 MIN/MAX/COUNT 重扫全表。
    */
   coverage({ rid = 0, from = 0, to = 0, known = null } = {}) {
     let first = 0;
     let last = 0;
     let messages = 0;
     if (known) {
-      first = Number(known.first) || 0;
-      last = Number(known.last) || 0;
-      messages = Number(known.total) || 0;
+      // 兼容旧调用方/旧快照（只有 first/last/total）；有 chat* 时优先用 chat*。
+      first = Number(known.chatFirst ?? known.first) || 0;
+      last = Number(known.chatLast ?? known.last) || 0;
+      messages = Number(known.chatTotal ?? known.total) || 0;
     } else {
       const where = ['kind = \'chat\''];
       const args = [];
@@ -1383,9 +1401,26 @@ class Store {
   }
 
   deleteVod(showId) {
-    const r = this.stmt("DELETE FROM messages WHERE source = 'vod' AND ext LIKE ?").run(`vod:${showId}:%`);
-    this.stmt('DELETE FROM vod_imports WHERE show_id = ?').run(String(showId));
-    return Number(r.changes) || 0;
+    const like = `vod:${showId}:%`;
+    const hasFts = fts.tableExists(this.db);
+    let removed = 0;
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      if (hasFts) {
+        this.stmt(
+          "DELETE FROM fts_bg WHERE rowid IN (SELECT id FROM messages WHERE source = 'vod' AND ext LIKE ?)"
+        ).run(like);
+      }
+      removed = Number(
+        this.stmt("DELETE FROM messages WHERE source = 'vod' AND ext LIKE ?").run(like).changes
+      ) || 0;
+      this.stmt('DELETE FROM vod_imports WHERE show_id = ?').run(String(showId));
+      this.db.exec('COMMIT');
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
+    return removed;
   }
 
   // ---------- 查询 ----------
@@ -1538,18 +1573,43 @@ class Store {
   }
 
   /**
-   * 共现挖掘的取样：只按 (cst, id) 全序取，和展示行怎么排无关。
+   * 共现挖掘的取样：只按 (cst, id) 全序**等距**取，和展示行怎么排无关。
+   * 以前取最新 N 条，长命查询的 15 个窗口全挤在最近一段时间；等距取首尾+中间，
+   * 窗口代表整段命中期。样本数不超过命中数时，取样数等于命中数。
    * 有物化表时从 hits 取（已带查询词/rid/from/to 过滤）；没有就回 messages 用同一条件。
+   * messages 回退路径只用一趟扫描（窗口 + 递归位置），不要照抄 hits 的「COUNT + 窗口」两趟。
    */
   sampleHits(rid, n = 15, { terms = [], from, to, useHits = false } = {}) {
     const lim = Math.max(1, Math.min(Number(n) || 15, 200));
     const useRid = Number(rid) || 0;
+    const pickPositions = (total) => {
+      const count = Math.min(lim, total);
+      const out = [];
+      for (let i = 0; i < count; i++) {
+        out.push(count === 1 ? 1 : Math.floor((i * (total - 1)) / (count - 1)) + 1);
+      }
+      return out;
+    };
     // useHits 必须由调用方明确给出：非 v2 路径不会重建 hits，
     // 表里可能还留着上一条查询的命中，误用会让共现词和 total 串到别的词上。
     if (useHits) {
       try {
-        const sql = `SELECT id, rid, cst FROM hits${useRid ? ' WHERE rid = ?' : ''} ORDER BY cst DESC, id DESC LIMIT ?`;
-        return useRid ? this.db.prepare(sql).all(useRid, lim) : this.db.prepare(sql).all(lim);
+        const where = useRid ? ' WHERE rid = ?' : '';
+        const args = useRid ? [useRid] : [];
+        const total =
+          Number(this.db.prepare(`SELECT COUNT(*) c FROM hits${where}`).get(...args).c) || 0;
+        if (!total) return [];
+        return this.db
+          .prepare(
+            `WITH ranked AS (
+               SELECT id, rid, cst, ROW_NUMBER() OVER (ORDER BY cst ASC, id ASC) AS rn
+               FROM hits${where}
+             )
+             SELECT id, rid, cst FROM ranked
+             WHERE rn IN (SELECT value FROM json_each(?))
+             ORDER BY cst ASC, id ASC`
+          )
+          .all(...args, JSON.stringify(pickPositions(total)));
       } catch {
         /* 没有 hits 表就退回 messages */
       }
@@ -1573,12 +1633,27 @@ class Store {
       where.push('cst <= ?');
       args.push(Number(to));
     }
-    args.push(lim);
+    const whereSql = where.length ? ' WHERE ' + where.join(' AND ') : '';
     const sql =
-      `SELECT id, rid, cst FROM messages` +
-      `${where.length ? ' WHERE ' + where.join(' AND ') : ''}` +
-      ' ORDER BY cst DESC, id DESC LIMIT ?';
-    return this.db.prepare(sql).all(...args);
+      `WITH base AS MATERIALIZED (
+         SELECT id, rid, cst,
+                ROW_NUMBER() OVER (ORDER BY cst ASC, id ASC) AS rn,
+                COUNT(*) OVER () AS total
+         FROM messages${whereSql}
+       ),
+       lim AS (SELECT MIN(?, total) AS cnt, total FROM base LIMIT 1),
+       pos(i, rn) AS (
+         SELECT 0, 1
+         UNION ALL
+         SELECT i + 1,
+                CASE WHEN l.cnt = 1 THEN 1
+                     ELSE CAST((i + 1) * (l.total - 1) / (l.cnt - 1) AS INTEGER) + 1 END
+         FROM pos, lim l WHERE i + 1 < l.cnt
+       )
+       SELECT b.id, b.rid, b.cst
+       FROM base b JOIN pos p ON p.rn = b.rn
+       ORDER BY b.cst ASC, b.id ASC`;
+    return this.db.prepare(sql).all(...args, lim);
   }
 
   /**
@@ -2249,6 +2324,104 @@ class Store {
     return list.map((term, i) => ({ term, n: Number(row[`t${i}`]) || 0 }));
   }
 
+  /**
+   * 按 FTS 统计每个词的真实命中数（共现词高频/占比闸门用）。
+   * 只走倒排索引，不做 instr 全表扫描；索引不完整、表不存在或词切不出 bigram 时返回 null，
+   * 调用方据此退回窗口计数，不能把 countTerms() 的全表扫描带进每次检索。
+   */
+  countTermsFts(terms, { rid, from, to } = {}) {
+    const list = (terms || []).map((t) => (t == null ? '' : String(t)));
+    if (!list.length) return [];
+    if (this._ftsReady !== true) return null;
+    if (!fts.tableExists(this.db)) return null;
+    try {
+      const lastId = Number(fts.metaGet(this.db, fts.LAST_ID_KEY) || 0);
+      const maxId = Number(this.db.prepare('SELECT COALESCE(MAX(id),0) AS m FROM messages').get().m) || 0;
+      if (lastId < maxId) return null;
+    } catch {
+      return null;
+    }
+    const where = [];
+    const args = [];
+    if (rid) {
+      where.push('m.rid = ?');
+      args.push(Number(rid));
+    }
+    if (from != null) {
+      where.push('m.cst >= ?');
+      args.push(Number(from));
+    }
+    if (to != null) {
+      where.push('m.cst <= ?');
+      args.push(Number(to));
+    }
+    const whereSql = where.length ? ' AND ' + where.join(' AND ') : '';
+    const sql = `SELECT COUNT(*) AS n FROM messages m
+                 WHERE m.id IN (SELECT rowid FROM fts_bg WHERE fts_bg MATCH ?)${whereSql}`;
+    try {
+      // 无 rid/时间筛选时直接数 FTS 文档，不读 messages；索引完整（lastId >= maxId）
+      // 且 _ftsReady 时才走到这里，行数应与 messages 一一对应。
+      const rawStmt = where.length ? null : this.db.prepare('SELECT COUNT(*) AS n FROM fts_bg WHERE fts_bg MATCH ?');
+      const stmt = where.length ? this.db.prepare(sql) : null;
+      const out = [];
+      for (const term of list) {
+        const match = fts.matchExpr([term]);
+        if (!match) return null;
+        const n = rawStmt ? rawStmt.get(match).n : stmt.get(match, ...args).n;
+        out.push({ term, n: Number(n) || 0 });
+      }
+      return out;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * FTS OR 并集命中数（共现占比闸门的分母/分子去重用）。
+   * 无 rid/from/to 时直接数 fts_bg 文档（快）；带筛选时 join messages 过滤。
+   * 索引未就绪/不完整或任一词切不出 token 时返回 null，调用方保留旧近似算法。
+   */
+  countFtsUnion(terms, { rid, from, to } = {}) {
+    const list = (terms || []).map((t) => (t == null ? '' : String(t)));
+    if (!list.length) return 0;
+    if (this._ftsReady !== true) return null;
+    if (!fts.tableExists(this.db)) return null;
+    try {
+      const lastId = Number(fts.metaGet(this.db, fts.LAST_ID_KEY) || 0);
+      const maxId = Number(this.db.prepare('SELECT COALESCE(MAX(id),0) AS m FROM messages').get().m) || 0;
+      if (lastId < maxId) return null;
+    } catch {
+      return null;
+    }
+    const match = fts.matchExpr(list);
+    if (!match) return null;
+    const where = [];
+    const args = [];
+    if (rid) {
+      where.push('m.rid = ?');
+      args.push(Number(rid));
+    }
+    if (from != null) {
+      where.push('m.cst >= ?');
+      args.push(Number(from));
+    }
+    if (to != null) {
+      where.push('m.cst <= ?');
+      args.push(Number(to));
+    }
+    const whereSql = where.length ? ' AND ' + where.join(' AND ') : '';
+    const sql = `SELECT COUNT(*) AS n FROM messages m
+                 WHERE m.id IN (SELECT rowid FROM fts_bg WHERE fts_bg MATCH ?)${whereSql}`;
+    try {
+      const rawStmt = where.length ? null : this.db.prepare('SELECT COUNT(*) AS n FROM fts_bg WHERE fts_bg MATCH ?');
+      const stmt = where.length ? this.db.prepare(sql) : null;
+      const row = rawStmt ? rawStmt.get(match) : stmt.get(match, ...args);
+      return Number(row.n) || 0;
+    } catch {
+      return null;
+    }
+  }
+
   /** 某段时间窗口内的弹幕（共现分析用） */
   windowMessages(rid, from, to, limit = 3000) {
     return this.db
@@ -2913,16 +3086,37 @@ class Store {
   /** 保留策略：删除早于 N 天的弹幕；分批删，避免一条长事务把采集卡死。 */
   async prune(days) {
     const cutoff = Date.now() - days * 86400000;
-    const del = this.db.prepare(
-      'DELETE FROM messages WHERE id IN (SELECT id FROM messages WHERE cst < ? LIMIT 5000)'
-    );
+    const hasFts = fts.tableExists(this.db);
+    const pick = this.db.prepare('SELECT id FROM messages WHERE cst < ? ORDER BY id LIMIT 5000');
+    const del = this.db.prepare('DELETE FROM messages WHERE id IN (SELECT value FROM json_each(?))');
+    const delFts = hasFts
+      ? this.db.prepare('DELETE FROM fts_bg WHERE rowid IN (SELECT value FROM json_each(?))')
+      : null;
+    const mergesOff = hasFts ? fts.disableMerge(this.db) : false;
     let removed = 0;
-    for (;;) {
-      const r = del.run(cutoff);
-      const n = Number(r.changes) || 0;
-      if (!n) break;
-      removed += n;
-      await new Promise((resolve) => setImmediate(resolve));
+    try {
+      for (;;) {
+        const ids = pick.all(cutoff).map((x) => Number(x.id));
+        if (!ids.length) break;
+        const json = JSON.stringify(ids);
+        this.exec('BEGIN IMMEDIATE');
+        try {
+          if (delFts) delFts.run(json);
+          const n = Number(del.run(json).changes) || 0;
+          this.exec('COMMIT');
+          removed += n;
+        } catch (err) {
+          try {
+            this.exec('ROLLBACK');
+          } catch {
+            /* 已回滚 */
+          }
+          throw err;
+        }
+        await new Promise((resolve) => setImmediate(resolve));
+      }
+    } finally {
+      if (mergesOff) fts.restoreMerge(this.db);
     }
     // 看点跟着弹幕一起过期，否则清完弹幕还留着一堆跳不过去的看点
     this.db.prepare('DELETE FROM highlights WHERE start_ms < ?').run(cutoff);
@@ -3062,7 +3256,7 @@ class Store {
     // S3：messages 与 fts_bg 同事务、同一份 id 列表删除；batch 100 是为了响应性。
     const hasFts = fts.tableExists(this.db);
     const pickIds = this.db.prepare(
-      `SELECT id FROM messages WHERE ${sqlWhere} ORDER BY id LIMIT 100`
+      `SELECT id, cst FROM messages WHERE ${sqlWhere} ORDER BY id LIMIT 100`
     );
     const delMsgs = this.db.prepare(
       'DELETE FROM messages WHERE id IN (SELECT value FROM json_each(?))'
@@ -3072,6 +3266,7 @@ class Store {
       : null;
     const mergesOff = hasFts ? fts.disableMerge(this.db) : false;
     let removed = 0;
+    let removedTo = null;
     let stopped = false;
     try {
       for (;;) {
@@ -3080,9 +3275,14 @@ class Store {
           break;
         }
         phase(PH.PRUNE_BATCH_BEGIN, removed);
-        const ids = pickIds.all(...args).map((x) => Number(x.id));
+        const batch = pickIds.all(...args);
+        const ids = batch.map((x) => Number(x.id));
         let n = 0;
         if (ids.length) {
+          for (const row of batch) {
+            const c = Number(row.cst);
+            if (removedTo == null || c > removedTo) removedTo = c;
+          }
           const json = JSON.stringify(ids);
           this.db.exec('BEGIN IMMEDIATE');
           try {
@@ -3166,27 +3366,32 @@ class Store {
     const emptiedRooms = this.zeroEmptyRoomCounts([...affected]);
 
     let floodChanged = 0;
-    if (!stopped && floodMode !== 'none') {
+    if (floodMode !== 'none') {
       if (floodMode === 'tail') {
-        // 清理会删掉 f 之后的所有弹幕，先把这一段的潮事件整段清掉。
-        // 正常完成时只重建最近 24 小时（活跃窗口），避免「删 90 天」变成全量重算。
-        // 取消/中断时消息还在，但也不能从 f 全量重建：1.6M 库一次全量要 4 分钟，
-        // 主线程会整段冻住（实测 263s）。这里同样夹到最近 24 小时，并明确告警——
-        // 代价是 f 到 24 小时前的那段潮事件缺失，下次增量会补回来。
-        if (r) this.db.prepare('DELETE FROM flood_events WHERE event_start >= ? AND rid = ?').run(f, r);
-        else this.db.prepare('DELETE FROM flood_events WHERE event_start >= ?').run(f);
-        const recent = Math.max(f, Date.now() - 24 * 3600 * 1000);
         if (stopped) {
-          console.warn(
-            `[清理] 已在区间内取消，弹幕潮只重建最近 24 小时（从 ${new Date(recent).toLocaleString('zh-CN', { hour12: false })} 起），` +
-              `更早的事件留待下次增量重建`
-          );
+          // 取消时只处理真正删掉的那段；不要为了已删区间做全量/长窗口重建。
+          if (removed > 0) {
+            floodChanged = this.deleteFloodOverlap(f, removedTo != null ? removedTo : f, r);
+            console.warn(
+              `[清理] 已在区间内取消，弹幕潮只清理已删区间（至 ${new Date(removedTo || f).toLocaleString('zh-CN', { hour12: false })}），` +
+                '其余事件保持不动'
+            );
+          }
+        } else {
+          // 清理会删掉 f 之后的所有弹幕，先把这一段的潮事件整段清掉。
+          // 正常完成时只重建最近 24 小时（活跃窗口），避免「删 90 天」变成全量重算。
+          if (r) this.db.prepare('DELETE FROM flood_events WHERE event_start >= ? AND rid = ?').run(f, r);
+          else this.db.prepare('DELETE FROM flood_events WHERE event_start >= ?').run(f);
+          const recent = Math.max(f, Date.now() - 24 * 3600 * 1000);
+          this.rebuildFloods({ since: recent, rid: r });
+          floodChanged = 1;
         }
-        const since = recent;
-        this.rebuildFloods({ since, rid: r });
-        floodChanged = 1;
       } else {
-        floodChanged = this.deleteFloodOverlap(f, t, r);
+        if (stopped) {
+          if (removed > 0) floodChanged = this.deleteFloodOverlap(f, removedTo != null ? removedTo : f, r);
+        } else {
+          floodChanged = this.deleteFloodOverlap(f, t, r);
+        }
       }
       if (typeof onProgress === 'function') onProgress({ phase: 'flood', changed: floodChanged });
     }
@@ -3230,13 +3435,26 @@ class Store {
   applyTopicRows(rows) {
     if (!rows || !rows.length) return 0;
     const upd = this.stmt('UPDATE messages SET topic = ?, stem = ?, ntxt = ? WHERE id = ?');
+    const hasFts = fts.tableExists(this.db);
+    const ftsLastId = hasFts ? Number(fts.metaGet(this.db, fts.LAST_ID_KEY) || 0) : 0;
+    const delFts = hasFts ? this.stmt('DELETE FROM fts_bg WHERE rowid = ?') : null;
+    const insFts = hasFts
+      ? this.stmt('INSERT OR IGNORE INTO fts_bg(rowid, t) VALUES(?, ?)')
+      : null;
     let n = 0;
     for (let i = 0; i < rows.length; i += 200) {
       const chunk = rows.slice(i, i + 200);
       this.exec('BEGIN IMMEDIATE');
       try {
         for (const r of chunk) {
-          upd.run(r.topic || '', r.stem || '', r.ntxt || '', r.id);
+          const ntxt = r.ntxt || '';
+          upd.run(r.topic || '', r.stem || '', ntxt, r.id);
+          // ntxt 变了，fts_bg 里的 bigram 也要同事务换掉；还没被索引（id > last_id）的行
+          // 留给后台续建，提前插入会撞上 buildStep 的「索引超前于游标」保护。
+          if (insFts && Number(r.id) <= ftsLastId) {
+            delFts.run(r.id);
+            insFts.run(r.id, fts.bigrams(ntxt));
+          }
           n++;
         }
         this.exec('COMMIT');
@@ -3271,9 +3489,22 @@ class Store {
       .all(limit);
     if (!rows.length) return 0;
     const upd = this.stmt('UPDATE messages SET topic = ?, stem = ?, ntxt = ? WHERE id = ?');
+    const hasFts = fts.tableExists(this.db);
+    const ftsLastId = hasFts ? Number(fts.metaGet(this.db, fts.LAST_ID_KEY) || 0) : 0;
+    const delFts = hasFts ? this.stmt('DELETE FROM fts_bg WHERE rowid = ?') : null;
+    const insFts = hasFts
+      ? this.stmt('INSERT OR IGNORE INTO fts_bg(rowid, t) VALUES(?, ?)')
+      : null;
     this.exec('BEGIN IMMEDIATE');
     try {
-      for (const r of rows) upd.run(classify(r.txt || ''), stemOf(r.txt || ''), keyOf(r.txt), r.id);
+      for (const r of rows) {
+        const ntxt = keyOf(r.txt);
+        upd.run(classify(r.txt || ''), stemOf(r.txt || ''), ntxt, r.id);
+        if (insFts && Number(r.id) <= ftsLastId) {
+          delFts.run(r.id);
+          insFts.run(r.id, fts.bigrams(ntxt));
+        }
+      }
       this.exec('COMMIT');
     } catch (err) {
       try {

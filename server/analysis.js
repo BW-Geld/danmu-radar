@@ -13,6 +13,15 @@ const fill = COPY.fill;
 const WINDOW_MS = 90 * 1000;
 /** 共现词真实命中超过这个值就剔除：抽奖/口播短语在全库几万条，并进召回会直接撑爆 cap。 */
 const COOC_MAX_HITS = Number(process.env.DANMU_COOC_MAX_HITS || 5000);
+/**
+ * 高频共现词占总命中超过这个比例也要剔除，不能只等总量撞到 cap。
+ * 默认 0.4：实测「哈哈」的共现词「卧槽」占 45.7%，0.5 会放过；需要可用 env 覆盖。
+ * 占比分子/分母都按 FTS OR 并集去重，重复命中只算一次（并集 ≤ 求和，占比会更高）。
+ */
+const COOC_MAX_SHARE = (() => {
+  const v = Number(process.env.DANMU_COOC_MAX_SHARE);
+  return Number.isFinite(v) && v > 0 && v <= 1 ? v : 0.4;
+})();
 /** 句首/句尾可剥掉的代词与语气词：「我好困啊」→「好困」 */
 const TRIM = new Set('我你您他她它们这那的了啊呀吧呢嘛哈哦嗯啦吗么'.split(''));
 /** 出现在词中间就说明这是跨句拼接的伪词 */
@@ -354,10 +363,48 @@ function search(store, opts = {}) {
   let hits = false;
   const dropped = [];
   if (v2 && cooccur.length) {
-    const sumCooc = cooccur.reduce((a, c) => a + Number(c.count || 0), 0);
-    const tooBig = cooccur.filter((c) => Number(c.count) > COOC_MAX_HITS);
-    if (tooBig.length && built1N + sumCooc > SEARCH_HITS_CAP) {
-      opts.log && opts.log(`[检索] 命中超过上限，尝试剔除高频共现词：${raw}`);
+    // 窗口计数（win）最多只有「15 个样本 × 400 行」，拿它和 5000/cap 比永远撞不到；
+    // 高频/占比闸门必须用全库真实命中数。只走 FTS 倒排索引，不扫 messages；
+    // FTS 不可用（无表/未建完/词切不出 token）时退回窗口计数，闸门不生效但不会拖慢检索。
+    const realCounts =
+      typeof store.countTermsFts === 'function' ? store.countTermsFts(coocTerms, { rid, from, to }) : null;
+    const countByTerm = new Map((realCounts || []).map((r) => [r.term, Number(r.n) || 0]));
+    const counted = realCounts
+      ? cooccur.map((c) => ({ ...c, count: countByTerm.get(c.term) || 0 }))
+      : cooccur;
+    const sumCooc = counted.reduce((a, c) => a + Number(c.count || 0), 0);
+    const tooBig = counted.filter((c) => Number(c.count) > COOC_MAX_HITS);
+    let sumAll = built1N + sumCooc;
+    let sumTooBig = tooBig.reduce((a, c) => a + Number(c.count || 0), 0);
+    let overCap = sumAll > SEARCH_HITS_CAP;
+    let bigShare = sumAll > 0 ? sumTooBig / sumAll : 0;
+    // FTS OR 并集去重：多个词落在同一行只算一次；分母用全部词（精确+同义+共现）的并集，
+    // 分子用 tooBig 词的并集。索引不可用/不完整或 OR 计数失败时保持上面的近似算法。
+    if (realCounts && typeof store.countFtsUnion === 'function') {
+      const unionAll = store.countFtsUnion(allTerms, { rid, from, to });
+      const unionTooBig =
+        unionAll != null && tooBig.length
+          ? store.countFtsUnion(
+              tooBig.map((c) => c.term),
+              { rid, from, to }
+            )
+          : unionAll != null
+            ? 0
+            : null;
+      if (unionAll != null && (tooBig.length === 0 || unionTooBig != null)) {
+        sumAll = unionAll;
+        if (tooBig.length) sumTooBig = unionTooBig;
+        overCap = sumAll > SEARCH_HITS_CAP;
+        bigShare = sumAll > 0 ? sumTooBig / sumAll : 0;
+      }
+    }
+    if (tooBig.length && (overCap || bigShare > COOC_MAX_SHARE)) {
+      opts.log &&
+        opts.log(
+          overCap
+            ? `[检索] 命中超过上限，尝试剔除高频共现词：${raw}`
+            : `[检索] 高频共现词占比 ${(bigShare * 100).toFixed(1)}%，尝试剔除：${raw}`
+        );
       const dropSet = new Set(tooBig.map((c) => c.term));
       for (const c of tooBig) dropped.push({ term: c.term, n: Number(c.count) });
       coocTerms = coocTerms.filter((term) => !dropSet.has(term));
@@ -783,7 +830,12 @@ function profile(store, uid, opts = {}) {
 
   // 采集缺口：断线期间的数据永久丢失，那段时间的「安静」不是用户不发言。
   // 所以有效采集时长要从跨度里扣掉缺口，频率类指标才有正确的分母。
-  const cov = store.coverage({ from: Number(totals.first), to: Number(totals.last), known: totals });
+  const cov = store.coverage({
+    from: Number(totals.first),
+    to: Number(totals.last),
+    // userTotals 只统计 kind='chat'；显式给 chat* 字段，别依赖 coverage 的旧字段兜底。
+    known: { chatFirst: totals.first, chatLast: totals.last, chatTotal: totals.total },
+  });
   const effectiveHours = cov.effectiveMs / 3600000;
   const gapMinutes = Math.round(cov.gapMs / 60000);
 

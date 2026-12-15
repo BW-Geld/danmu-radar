@@ -14,6 +14,7 @@ const path = require('node:path');
 const net = require('node:net');
 const { execFileSync } = require('node:child_process');
 const { Store } = require('../server/db');
+const fts = require('../server/fts');
 
 const ROOT = path.join(__dirname, '..');
 const LIVE_DB = path.join(ROOT, 'dist', '弹幕雷达-便携版', 'data', 'danmaku.db');
@@ -287,10 +288,10 @@ function makeBackup(db, dbPath) {
   return { path: dest, bytes, ms: Date.now() - t };
 }
 
-async function batchDelete(db, dbPath, sql, args, label, stats) {
-  const del = db.prepare(sql);
+async function batchDelete(db, dbPath, sql, args, label, stats, batchFn = null) {
+  const del = batchFn ? null : db.prepare(sql);
   for (;;) {
-    const n = Number(del.run(...args).changes) || 0;
+    const n = Number((batchFn ? batchFn() : del.run(...args).changes)) || 0;
     if (!n) break;
     stats.removed += n;
     stats.batches += 1;
@@ -406,14 +407,36 @@ async function main() {
     const where = ['cst >= ?', 'cst <= ?'];
     const args = [from, to];
     if (opts.rid) { where.push('rid = ?'); args.push(opts.rid); }
-    await batchDelete(
-      db,
-      dbPath,
-      `DELETE FROM messages WHERE id IN (SELECT id FROM messages WHERE ${where.join(' AND ')} LIMIT ${BATCH})`,
-      args,
-      'messages',
-      stats
+    const hasFts = Boolean(
+      db.prepare("SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'fts_bg'").get()
     );
+    const pick = db.prepare(`SELECT id FROM messages WHERE ${where.join(' AND ')} ORDER BY id LIMIT ${BATCH}`);
+    const delMsgs = db.prepare('DELETE FROM messages WHERE id IN (SELECT value FROM json_each(?))');
+    const delFts = hasFts
+      ? db.prepare('DELETE FROM fts_bg WHERE rowid IN (SELECT value FROM json_each(?))')
+      : null;
+    const mergesOff = hasFts ? fts.disableMerge(db) : false;
+    try {
+      await batchDelete(db, dbPath, null, [], 'messages', stats, () => {
+        const ids = pick.all(...args).map((x) => Number(x.id));
+        if (!ids.length) return 0;
+        const json = JSON.stringify(ids);
+        db.exec('BEGIN IMMEDIATE');
+        try {
+          if (delFts) delFts.run(json);
+          const n = Number(delMsgs.run(json).changes) || 0;
+          db.exec('COMMIT');
+          return n;
+        } catch (err) {
+          try {
+            db.exec('ROLLBACK');
+          } catch {}
+          throw err;
+        }
+      });
+    } finally {
+      if (mergesOff) fts.restoreMerge(db);
+    }
     result.removed.messages = stats.removed;
     result.walPeak = stats.walPeak;
 

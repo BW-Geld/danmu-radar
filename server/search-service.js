@@ -247,6 +247,10 @@ function onWorkerTimeout(entry) {
   const { wal, ck } = walInfo();
   const what = entry.kind === 'export' ? `导出 ${entry.payload.kind}` : `q=${entry.payload.q || ''}`;
   if (inflight === entry) inflight = null;
+  if (entry.timeoutTimer) {
+    clearTimeout(entry.timeoutTimer);
+    entry.timeoutTimer = null;
+  }
   finish(entry, err('timeout', '检索超时'));
   abandoned.set(entry.id, entry);
   log(
@@ -264,24 +268,36 @@ function onHardTimeout(entry) {
     inflight = null;
     finish(entry, err('timeout', '检索超时'));
   }
-  const current = worker;
-  worker = null;
+  const current = entry.worker || worker;
   if (current) {
-    dying.set(current, { at: Date.now() });
-    current.terminate().catch(() => {});
+    // 只杀这一个请求所属的 worker，不能误伤已经补建的新 worker。
+    if (!dying.has(current)) {
+      dying.set(current, { at: Date.now() });
+      current.terminate().catch(() => {});
+    }
+    if (worker === current) {
+      if (inflight) {
+        const other = inflight;
+        inflight = null;
+        finish(other, err('timeout', '检索超时'));
+      }
+      worker = null;
+      state = 'starting';
+    }
   }
-  state = 'starting';
   log(`[检索] 查询超过 ${entry.hardMs || cfg.hardKillMs}ms 未返回，终结 worker；dying=${dying.size}`);
-  if (dying.size >= cfg.maxDying) {
+  if (worker === null && dying.size >= cfg.maxDying) {
     rejectQueue('busy', '检索忙，请稍后重试');
     const waiters = readyWaiters;
     readyWaiters = [];
     for (const w of waiters) w(false);
     return;
   }
-  setTimeout(() => {
-    if (state !== 'stopped' && !worker) spawn();
-  }, 50);
+  if (worker === null) {
+    setTimeout(() => {
+      if (state !== 'stopped' && !worker) spawn();
+    }, 50);
+  }
 }
 
 function onWorkerFailure(reason) {
@@ -383,7 +399,7 @@ function handleWorkerExit(w, code) {
     dying.delete(w);
     log(`[检索] 旧 worker 退出，僵尸存活 ${Date.now() - info.at}ms（dying=${dying.size}）`);
     // 之前因为僵尸占满上限而没新建的，现在补上。
-    if (!worker && (state === 'starting' || state === 'unavailable')) trySpawn();
+    if (!worker && state === 'starting') trySpawn();
     return;
   }
   if (w !== worker) return;
@@ -423,11 +439,14 @@ function dispatch(entry) {
   entry.dispatched = true;
   entry.dispatchedAt = Date.now();
   inflight = entry;
+  entry.worker = worker;
   entry.timeoutTimer = setTimeout(() => onWorkerTimeout(entry), entry.timeoutMs);
   // 冷启动/预热未完成时，单次查询本来就可能跑几十秒（1.3GB 冷盘实测 26–49s）；
   // 这段窗口的硬杀阈值必须跟首查预算对齐，否则 90s 一到又把 worker 杀掉，回到 503 螺旋。
   const preWarm = warmState === 'pending' || warmState === 'running' || !firstSearchDone || Date.now() < coldUntil;
-  const hardMs = preWarm ? Math.max(cfg.hardKillMs, cfg.firstTimeoutMs) : cfg.hardKillMs;
+  const hardMs = preWarm
+    ? Math.max(cfg.hardKillMs, entry.timeoutMs || 0, cfg.firstTimeoutMs)
+    : Math.max(cfg.hardKillMs, entry.timeoutMs || 0);
   entry.hardMs = hardMs;
   entry.hardTimer = setTimeout(() => onHardTimeout(entry), hardMs);
   const ftsReady = !!(cfg.store && cfg.store._ftsReady);
@@ -443,7 +462,7 @@ function dispatch(entry) {
 }
 
 function drain() {
-  while (state === 'ready' && !inflight && queue.length) {
+  while (state === 'ready' && !inflight && abandoned.size === 0 && queue.length) {
     const entry = queue.shift();
     dispatch(entry);
   }
@@ -480,7 +499,7 @@ function run(kind, payload, timeoutMs) {
       dispatched: false,
       dispatchedAt: 0,
     };
-    if (state === 'ready' && !inflight) {
+    if (state === 'ready' && !inflight && abandoned.size === 0) {
       dispatch(entry);
       return;
     }
@@ -581,7 +600,7 @@ function stop() {
 }
 
 function init(options = {}) {
-  coldUntil = Date.now() + 6 * 60 * 1000;
+  coldUntil = Date.now() + (Number.isFinite(options.coldMs) && options.coldMs >= 0 ? options.coldMs : 6 * 60 * 1000);
   cfg = {
     ...DEFAULTS,
     ...(Number.isFinite(options.timeoutMs) && options.timeoutMs > 0 ? { timeoutMs: options.timeoutMs } : {}),

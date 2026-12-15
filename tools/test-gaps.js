@@ -120,7 +120,20 @@ ok('lastMessageAt 取该房间最后一条聊天时间', () => {
   if (store.lastMessageAt(999999) !== 0) throw new Error('空房间应返回 0');
 });
 
-console.log(`\n${passed}/9 通过`);
+ok('coverage({known}) 读取 chat 口径快照，不把非 chat 行算进来', () => {
+  store.insertBatch([{ rid: RID, uid: 9, txt: '礼物', cst: T0 + 1800000, kind: 'gift', nn: 'g', source: 'live' }]);
+  const full = store.coverage({ rid: RID });
+  const known = { chatFirst: full.first, chatLast: full.last, chatTotal: full.messages };
+  const c = store.coverage({ rid: RID, known });
+  if (full.messages !== 2) throw new Error(`chat 消息数应为 2，实际 ${full.messages}`);
+  if (c.messages !== full.messages || c.first !== full.first || c.last !== full.last) {
+    throw new Error(`known 结果不一致：${JSON.stringify({ full, c })}`);
+  }
+  if (store.coverage({}).messages !== 2) throw new Error('无筛选 coverage 也应为 chat 口径');
+  if (store.stats({ fresh: true }).total !== 3) throw new Error('stats 总条数应包含非 chat 行');
+});
+
+console.log(`\n${passed}/10 通过`);
 store.close();
 try {
   fs.unlinkSync(tmp);

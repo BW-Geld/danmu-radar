@@ -25,7 +25,18 @@ const PERSIST_EVERY_MS = 60 * 1000;
 const META_KEY = 'stats_snapshot';
 const ROOMS_KEY = 'rooms_snapshot';
 
-const EMPTY = { total: 0, users: 0, first: 0, last: 0, today: 0, dbBytes: 0, pending: true };
+const EMPTY = {
+  total: 0,
+  users: 0,
+  first: 0,
+  last: 0,
+  chatTotal: 0,
+  chatFirst: 0,
+  chatLast: 0,
+  today: 0,
+  dbBytes: 0,
+  pending: true,
+};
 
 class StatsService {
   constructor() {
@@ -41,6 +52,8 @@ class StatsService {
     this.roomsBusy = false;
     this.roomsWorker = null;
     this.roomsTimer = null;
+    this._statsRefreshPending = false;
+    this._roomsRefreshPending = false;
     this.mode = process.env.DANMU_STATS_SQL === 'split' ? 'split' : 'merged';
     this.log = (m) => console.log(m);
   }
@@ -52,10 +65,24 @@ class StatsService {
       const raw = store.metaGet(META_KEY);
       if (raw) {
         const saved = JSON.parse(raw);
-        if (saved && saved.v === 1 && typeof saved.total === 'number') {
-          this.snapshot = { ...saved, persisted: true };
+        if (saved && saved.v === 1) {
+          // 0.7.1 的 v:1 快照没有 chat* 字段；当时 messages 只有 chat 行，用总计兜底，
+          // 避免升级后首轮被丢掉、页头显示 pending 0 直到重算完。
+          const chatTotal = typeof saved.chatTotal === 'number' ? saved.chatTotal : saved.total;
+          const chatFirst = typeof saved.chatFirst === 'number' ? saved.chatFirst : saved.first;
+          const chatLast = typeof saved.chatLast === 'number' ? saved.chatLast : saved.last;
+          if (
+            typeof saved.total === 'number' &&
+            typeof chatTotal === 'number' &&
+            typeof chatFirst === 'number' &&
+            typeof chatLast === 'number'
+          ) {
+            this.snapshot = { ...saved, chatTotal, chatFirst, chatLast, persisted: true };
+          } else {
+            this.log('[统计] 持久化快照版本不匹配或缺少 chat 字段，丢弃重算');
+          }
         } else {
-          this.log('[统计] 持久化快照版本不匹配，丢弃重算');
+          this.log('[统计] 持久化快照版本不匹配或缺少 chat 字段，丢弃重算');
         }
       }
     } catch (err) {
@@ -98,6 +125,26 @@ class StatsService {
     this.scheduleRooms(0);
   }
 
+  /** 数据发生写变更后强制刷新房间汇总（不受 60 秒节流）。 */
+  refreshRooms() {
+    if (!this.store) return;
+    if (this.roomsBusy) {
+      this._roomsRefreshPending = true;
+      return;
+    }
+    this.scheduleRooms(0);
+  }
+
+  /** 删房后立刻从快照里拿掉，避免 roomListFull 继续返回已删房间。 */
+  dropRoom(rid) {
+    const id = Number(rid);
+    if (Array.isArray(this.rooms)) {
+      this.rooms = this.rooms.filter((r) => Number(r.rid) !== id);
+      this.roomsAt = 0;
+    }
+    this.refreshRooms();
+  }
+
   schedule(delay) {
     if (this.timer) clearTimeout(this.timer);
     this.timer = setTimeout(() => this.run(), Math.max(0, delay));
@@ -125,9 +172,18 @@ class StatsService {
       return;
     }
     this.busy = true;
-    const w = new Worker(path.join(__dirname, 'stats-worker.js'), {
-      workerData: { dbPath: this.store.path, mode: this.mode },
-    });
+    let w;
+    try {
+      w = new Worker(path.join(__dirname, 'stats-worker.js'), {
+        workerData: { dbPath: this.store.path, mode: this.mode },
+      });
+    } catch (err) {
+      this.busy = false;
+      this.worker = null;
+      this.log(`[统计] worker 启动失败：${err.message}`);
+      this.schedule(MIN_INTERVAL_MS);
+      return;
+    }
     this.worker = w;
     w.once('message', (msg) => {
       this.busy = false;
@@ -148,13 +204,15 @@ class StatsService {
       } else {
         this.log(`[统计] worker 失败：${(msg && msg.error) || 'unknown'}`);
       }
-      this.schedule(this.nextDelay());
+      this.schedule(this._statsRefreshPending ? 50 : this.nextDelay());
+      this._statsRefreshPending = false;
     });
     w.once('error', (err) => {
       this.busy = false;
       this.worker = null;
       this.log(`[统计] worker 错误：${err.message}`);
-      this.schedule(MIN_INTERVAL_MS);
+      this.schedule(this._statsRefreshPending ? 50 : MIN_INTERVAL_MS);
+      this._statsRefreshPending = false;
     });
   }
 
@@ -164,9 +222,19 @@ class StatsService {
       return;
     }
     this.roomsBusy = true;
-    const w = new Worker(path.join(__dirname, 'rooms-worker.js'), {
-      workerData: { dbPath: this.store.path },
-    });
+    let w;
+    try {
+      w = new Worker(path.join(__dirname, 'rooms-worker.js'), {
+        workerData: { dbPath: this.store.path },
+      });
+    } catch (err) {
+      this.roomsBusy = false;
+      this.roomsWorker = null;
+      this.log(`[房间] worker 启动失败：${err.message}`);
+      this.scheduleRooms(this._roomsRefreshPending ? 0 : ROOMS_INTERVAL_MS);
+      this._roomsRefreshPending = false;
+      return;
+    }
     this.roomsWorker = w;
     w.once('message', (msg) => {
       this.roomsBusy = false;
@@ -188,7 +256,8 @@ class StatsService {
       } else {
         this.log(`[房间] 汇总失败：${(msg && msg.error) || 'unknown'}`);
       }
-      this.scheduleRooms(ROOMS_INTERVAL_MS);
+      this.scheduleRooms(this._roomsRefreshPending ? 0 : ROOMS_INTERVAL_MS);
+      this._roomsRefreshPending = false;
     });
     w.once('error', (err) => {
       this.roomsBusy = false;
@@ -213,6 +282,11 @@ class StatsService {
   }
 
   refresh() {
+    this._statsRefreshPending = false;
+    if (this.busy) {
+      this._statsRefreshPending = true;
+      return;
+    }
     this.schedule(50);
   }
 

@@ -1,4 +1,4 @@
-﻿'use strict';
+'use strict';
 
 /** 回填 worker：只读连接，只做 SELECT + 纯 JS 计算；写由主线程 applyTopicRows 完成。 */
 
@@ -11,7 +11,7 @@ let store = null;
 
 async function main() {
   store = new Store(workerData.dbPath, { readOnly: true });
-  if (store.metaGet('topic_v1')) {
+  if (!workerData.force && store.metaGet('topic_v1')) {
     console.log('[回填] 已完成过（meta.topic_v1 存在），跳过');
     parentPort.postMessage({ type: 'done', total: 0 });
     return;

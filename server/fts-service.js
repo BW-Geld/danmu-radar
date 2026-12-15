@@ -87,7 +87,7 @@ async function catchUp(store, { log, batch }) {
     }
     if (total > 0) log(`[索引] FTS 增量补 ${total} 行`);
     // 周期检查只做 O(1) 的 lag；完整性问题交给启动时的一次性 verify，
-    // 以及 0.7.2 在 prune/deleteRoomData 源头删索引。
+    // 删除/回填在源头同事务维护 fts_bg（prune/deleteRoomData/deleteVod/applyTopicRows）。
     const { lag } = readState(store);
     if (lag > LAG_LIMIT) {
       ready = false;

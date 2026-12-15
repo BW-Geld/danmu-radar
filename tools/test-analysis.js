@@ -115,6 +115,11 @@ check('复读机样本可画像', bot.ok, `${bot.total} 条`);
 check('识别出复读/机器化标签', bot.labels.some((l) => ['repeat', 'bot'].includes(l.key)), bot.labels.map((l) => l.label).join('/'));
 check('重复率高', bot.stats.repeatRatio > 0.5, `repeatRatio=${bot.stats.repeatRatio}`);
 check('机器化评分偏高', bot.scores.bot >= 50, `bot=${bot.scores.bot}`);
+check(
+  '画像 coverage 保留采集跨度与有效时长',
+  !!bot.coverage && bot.coverage.spanHours > 0 && bot.coverage.effectiveHours > 0,
+  JSON.stringify(bot.coverage)
+);
 
 // 画像全量口径：SQL 聚合必须和 Node 逐条重算一致
 const botRows = store.userProfileRows('888888');

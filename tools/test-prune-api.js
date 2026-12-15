@@ -42,12 +42,16 @@ let server;
 (async () => {
   const store = new Store(dbPath);
   const now = Date.now();
+  const dayStart = new Date(now);
+  dayStart.setHours(0, 0, 0, 0);
+  const elapsed = Math.max(1, now - dayStart.getTime());
+  const seed = (frac) => dayStart.getTime() + Math.floor(elapsed * frac);
   const ins = store.db.prepare(
     'INSERT INTO messages (rid, uid, nn, txt, ntxt, kind, cst, hkey) VALUES (?,?,?,?,?,?,?,?)'
   );
-  ins.run(1, 'u1', '甲', '一', '一', 'chat', now - 2 * 3600 * 1000, 'a1');
-  ins.run(1, 'u1', '甲', '二', '二', 'chat', now - 3600 * 1000, 'a2');
-  ins.run(1, 'u2', '乙', '三', '三', 'chat', now - 1800 * 1000, 'a3');
+  ins.run(1, 'u1', '甲', '一', '一', 'chat', seed(0.2), 'a1');
+  ins.run(1, 'u1', '甲', '二', '二', 'chat', seed(0.5), 'a2');
+  ins.run(1, 'u2', '乙', '三', '三', 'chat', seed(0.8), 'a3');
   store.close();
 
   server = spawn(process.execPath, ['server/index.js'], {
@@ -73,7 +77,7 @@ let server;
   const s2 = new Store(dbPath);
   s2.db
     .prepare('INSERT INTO messages (rid, uid, nn, txt, ntxt, kind, cst, hkey) VALUES (?,?,?,?,?,?,?,?)')
-    .run(1, 'u3', '丙', '四', '四', 'chat', Date.now() - 10 * 60 * 1000, 'a4');
+    .run(1, 'u3', '丙', '四', '四', 'chat', seed(0.9), 'a4');
   s2.close();
   const conflict = await call('/api/prune/range', {
     method: 'POST',

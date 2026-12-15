@@ -55,29 +55,42 @@ async function getJson(url, showId, { retries = 2, timeout = 15000 } = {}) {
 }
 
 /** 解析录播页面内联数据：标题、时长、房间号、页内弹幕数 */
-async function fetchMeta(showId) {
-  const res = await fetch(`https://v.douyu.com/show/${showId}`, {
-    headers: {
-      'User-Agent': UA,
-      Accept: 'text/html,application/xhtml+xml',
-      'Accept-Language': 'zh-CN,zh;q=0.9',
-    },
-  });
-  const html = await res.text();
-  const num = (re) => {
-    const m = html.match(re);
-    return m ? Number(m[1]) : null;
-  };
-  const titleM = html.match(/<title>([^<]+)<\/title>/);
-  return {
-    showId,
-    vid: num(/"point_id"\s*:\s*"?(\d+)/),
-    roomId: num(/"room_id"\s*:\s*"?(\d+)/) || num(/"rid"\s*:\s*"?(\d+)/),
-    duration: num(/"duration"\s*:\s*"?(\d+)/) || num(/"video_duration"\s*:\s*"?(\d+)/),
-    danmuNum: num(/"danmu_num"\s*:\s*"?(\d+)/),
-    title: titleM ? titleM[1].replace(/[-_]斗鱼视频\s*$/, '').trim() : showId,
-    htmlBytes: html.length,
-  };
+async function fetchMeta(showId, { retries = 2, timeout = 15000 } = {}) {
+  let lastErr = null;
+  for (let i = 0; i <= retries; i++) {
+    try {
+      const res = await fetch(`https://v.douyu.com/show/${showId}`, {
+        headers: {
+          'User-Agent': UA,
+          Accept: 'text/html,application/xhtml+xml',
+          'Accept-Language': 'zh-CN,zh;q=0.9',
+        },
+        signal: AbortSignal.timeout(timeout),
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const html = await res.text();
+      const num = (re) => {
+        const m = html.match(re);
+        return m ? Number(m[1]) : null;
+      };
+      const titleM = html.match(/<title>([^<]+)<\/title>/);
+      return {
+        showId,
+        vid: num(/"point_id"\s*:\s*"?(\d+)/),
+        roomId: num(/"room_id"\s*:\s*"?(\d+)/) || num(/"rid"\s*:\s*"?(\d+)/),
+        duration: num(/"duration"\s*:\s*"?(\d+)/) || num(/"video_duration"\s*:\s*"?(\d+)/),
+        danmuNum: num(/"danmu_num"\s*:\s*"?(\d+)/),
+        title: titleM ? titleM[1].replace(/[-_]斗鱼视频\s*$/, '').trim() : showId,
+        htmlBytes: html.length,
+      };
+    } catch (err) {
+      lastErr = err;
+      if (i < retries) await sleep(400 * (i + 1));
+    }
+  }
+  const err = new Error(`录播页面获取失败：${lastErr && lastErr.message ? lastErr.message : lastErr}`);
+  err.code = 'VOD_META';
+  throw err;
 }
 
 async function fetchCount(showId) {
@@ -101,8 +114,16 @@ async function fetchAll(showId, { onProgress, maxPages = MAX_PAGES } = {}) {
       showId
     );
     if (r.error !== 0) {
-      if (page === 1) return { ok: false, msg: r.msg || '接口返回错误', rows: [] };
-      break;
+      if (page === 1) {
+        return { ok: false, partial: false, pages: 0, msg: r.msg || '接口返回错误', rows: [] };
+      }
+      return {
+        ok: false,
+        partial: true,
+        pages: page - 1,
+        msg: `第 ${page} 页拉取失败：${r.msg || '接口返回错误'}`,
+        rows,
+      };
     }
     const list = r.data?.list || [];
     let fresh = 0;
@@ -179,7 +200,12 @@ async function importVod(store, input, { onProgress, force = false } = {}) {
     };
   }
 
-  const meta = await fetchMeta(showId);
+  let meta;
+  try {
+    meta = await fetchMeta(showId);
+  } catch (err) {
+    return { ok: false, error: err.message, showId };
+  }
   const cnt = await fetchCount(showId);
   const total = cnt.ok ? cnt.count : meta.danmuNum || 0;
 
@@ -187,7 +213,16 @@ async function importVod(store, input, { onProgress, force = false } = {}) {
   const pulled = await fetchAll(showId, {
     onProgress: (p) => onProgress?.({ phase: 'pages', total, ...p }),
   });
-  if (!pulled.ok) return { ok: false, error: pulled.msg || '拉取失败', showId, meta };
+  if (!pulled.ok) {
+    return {
+      ok: false,
+      error: pulled.msg || '拉取失败',
+      showId,
+      meta,
+      partial: !!pulled.partial,
+      pulled: (pulled.rows || []).length,
+    };
+  }
 
   // 判断 sts 是否整场同值（剪辑片段常见）→ 改用 上传时间 + tl 还原时间轴
   const stsSet = new Set(pulled.rows.map((x) => x.sts).filter((v) => v != null));
@@ -203,8 +238,21 @@ async function importVod(store, input, { onProgress, force = false } = {}) {
     onProgress?.({ phase: 'insert', done: Math.min(rows.length, i + CHUNK), total: rows.length });
   }
 
-  const users = new Set(rows.map((r) => r.uid)).size;
-  const span = rows.length ? (rows[rows.length - 1].cst - rows[0].cst) / 60000 : 0;
+  let stat = null;
+  try {
+    const prefix = `vod:${showId}:`;
+    const row = store.db
+      .prepare(
+        'SELECT COUNT(*) AS n, COUNT(DISTINCT uid) AS u, MIN(cst) AS f, MAX(cst) AS l FROM messages WHERE ext >= ? AND ext < ?'
+      )
+      .get(prefix, prefix + '\uFFFF');
+    if (row && Number(row.n) > 0) stat = row;
+  } catch {}
+  const stored = stat ? Number(stat.n) : imported;
+  const users = stat ? Number(stat.u) : new Set(rows.map((r) => r.uid)).size;
+  const first = stat ? Number(stat.f) : rows[0]?.cst || null;
+  const last = stat ? Number(stat.l) : rows[rows.length - 1]?.cst || null;
+  const span = first != null && last != null ? (last - first) / 60000 : 0;
 
   // 记一个占位房间，让"按房间筛选"能选到它；auto_start=0，重启不会去连直播流
   if (meta.roomId) {
@@ -219,7 +267,7 @@ async function importVod(store, input, { onProgress, force = false } = {}) {
     roomId: meta.roomId,
     duration: meta.duration,
     total,
-    imported: rows.length,
+    imported,
   });
 
   return {
@@ -232,13 +280,14 @@ async function importVod(store, input, { onProgress, force = false } = {}) {
     apiCount: total,
     pulled: pulled.rows.length,
     imported,
+    stored,
     users,
-    perUser: users ? +(rows.length / users).toFixed(2) : 0,
-    density: span > 0 ? +(rows.length / span).toFixed(1) : null,
+    perUser: users ? +(stored / users).toFixed(2) : 0,
+    density: span > 0 ? +(stored / span).toFixed(1) : null,
     spanMinutes: +span.toFixed(1),
     uniformSts,
-    first: rows[0]?.cst || null,
-    last: rows[rows.length - 1]?.cst || null,
+    first,
+    last,
   };
 }
 

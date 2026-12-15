@@ -62,8 +62,63 @@ setInterval(() => {
 
 const HOST = process.env.DANMU_HOST || '127.0.0.1';
 const PORT = Number(process.env.DANMU_PORT || 7788);
+const UPLOAD_LIMIT = Math.max(1, Number(process.env.DANMU_UPLOAD_LIMIT) || 512 * 1024 * 1024);
 const ROOT = path.join(__dirname, '..');
 const WEB = path.join(ROOT, 'web');
+const ALLOWED_HOSTNAMES = new Set([
+  '127.0.0.1',
+  'localhost',
+  '::1',
+  String(HOST || '').replace(/^\[|\]$/g, '').toLowerCase(),
+]);
+// DANMU_HOST=0.0.0.0 / :: 时显式允许从本机网卡地址访问（局域网打开页面仍是原有能力）。
+// 只放本机实际网卡地址，不放任意私网网段，DNS rebinding 仍被 Host 校验挡住。
+if (['0.0.0.0', '::', '[::]'].includes(String(HOST || '').toLowerCase())) {
+  for (const list of Object.values(os.networkInterfaces())) {
+    for (const ni of list || []) {
+      const addr = String((ni && ni.address) || '').replace(/^\[|\]$/g, '').toLowerCase();
+      if (addr) ALLOWED_HOSTNAMES.add(addr);
+    }
+  }
+}
+
+function hostnameAllowed(hostname) {
+  const name = String(hostname || '').replace(/^\[|\]$/g, '').toLowerCase();
+  return ALLOWED_HOSTNAMES.has(name);
+}
+
+/**
+ * 本地服务没有鉴权，DNS rebinding / 跨站表单能直接打进来。
+ * 只接受本机 Host；带 Origin 的请求必须是同源；无 Origin 的状态变更还要求 JSON。
+ */
+function checkRequestOrigin(req) {
+  const origin = req.headers.origin;
+  const site = String(req.headers['sec-fetch-site'] || '').toLowerCase();
+  if (site === 'cross-site') return { ok: false, status: 403, error: 'cross-site request blocked' };
+  if (origin != null) {
+    let o;
+    try {
+      o = new URL(String(origin));
+    } catch {
+      return { ok: false, status: 403, error: 'bad origin' };
+    }
+    if ((o.protocol !== 'http:' && o.protocol !== 'https:') || !hostnameAllowed(o.hostname)) {
+      return { ok: false, status: 403, error: 'origin not allowed' };
+    }
+    const reqHost = String(req.headers.host || '').toLowerCase();
+    if (!reqHost || o.host.toLowerCase() !== reqHost) {
+      return { ok: false, status: 403, error: 'cross-origin request blocked' };
+    }
+    return { ok: true };
+  }
+  const method = String(req.method || '').toUpperCase();
+  if (method === 'GET' || method === 'HEAD' || method === 'OPTIONS') return { ok: true };
+  const ct = String(req.headers['content-type'] || '').toLowerCase();
+  if (!ct.startsWith('application/json')) {
+    return { ok: false, status: 415, error: '请求需要 Content-Type: application/json' };
+  }
+  return { ok: true };
+}
 
 // 兜底：采集型服务不能让一次请求的异常带走整个进程。
 // 未处理的 Promise 失败只记堆栈（通常是单个请求/单个 worker 的失败）；
@@ -178,6 +233,21 @@ let noTrayLogged = false;
 function clearSearchCaches() {
   analysis.clearCaches();
   searchService.invalidate();
+}
+
+/** 所有会改库内容的接口共用的失效流程：搜索/画像/统计/房间汇总/SSE。 */
+function afterWrite({ userIndex = false, rooms = true, stats = true } = {}) {
+  clearSearchCaches();
+  if (stats) {
+    store.invalidateStats();
+    statsService.refresh();
+  }
+  if (userIndex) store.invalidateUserIndex();
+  if (rooms) {
+    statsService.refreshRooms();
+    broadcast('rooms', roomListFull());
+  }
+  if (stats) broadcast('stats', statsService.get());
 }
 
 // ---------------------------------------------------------------- 界面偏好
@@ -306,7 +376,7 @@ async function autoPrune() {
     const removed = await store.prune(RETENTION_DAYS);
     store.metaSet('last_prune_at', String(Date.now()));
     if (removed > 0) {
-      clearSearchCaches();
+      afterWrite({ userIndex: true });
       console.log(`[维护] 自动清理 ${removed} 条超过 ${RETENTION_DAYS} 天的弹幕`);
     }
   } catch (err) {
@@ -358,14 +428,14 @@ setInterval(autoPrune, 12 * 3600 * 1000).unref();
 
 /** 回填 topic / stem（老库一次性），再定时重建弹幕潮事件 */
 let backfillBusy = false;
-function backfillDerived() {
+function backfillDerived({ force = false, lockHeld = false } = {}) {
   if (backfillBusy) {
     console.warn('[维护] 回填跳过：上一轮未完成');
-    return Promise.resolve(false);
+    return Promise.resolve({ ok: false, skipped: 'busy' });
   }
-  if (maintenanceBusy || floodBusy) {
+  if (floodBusy || (!lockHeld && maintenanceBusy)) {
     console.warn('[维护] 回填跳过：其它维护任务进行中');
-    return Promise.resolve(false);
+    return Promise.resolve({ ok: false, skipped: 'maintenance' });
   }
   backfillBusy = true;
   const startedAt = Date.now();
@@ -374,18 +444,18 @@ function backfillDerived() {
     let worker = null;
     let done = false;
     let lastLog = 0;
-    const finish = (ok, detail = '') => {
+    const finish = (ok, detail = '', total = 0) => {
       if (done) return;
       done = true;
       backfillBusy = false;
       const ms = Date.now() - startedAt;
       if (ms >= 1000) console.log(`[维护] 回填耗时 ${ms}ms${detail ? ` ${detail}` : ''}`);
       timing.mark('backfill-worker-done', `${ms}ms ${detail}`);
-      resolve(ok);
+      resolve({ ok, detail, total });
     };
     try {
       worker = new Worker(path.join(__dirname, 'backfill-worker.js'), {
-        workerData: { dbPath: store.path, batch: 500 },
+        workerData: { dbPath: store.path, batch: 500, force: !!force },
       });
     } catch (err) {
       console.warn(`[维护] 回填 worker 启动失败：${err.message}`);
@@ -415,7 +485,7 @@ function backfillDerived() {
           store.metaSet('topic_v1', String(Date.now()));
           console.log(`[维护] 回填词条分类 ${msg.total} 条`);
         }
-        finish(true, `total=${msg.total}`);
+        finish(true, `total=${msg.total}`, msg.total);
         return;
       }
       if (msg.type === 'error') {
@@ -438,6 +508,29 @@ function backfillDerived() {
 }
 
 let floodBusy = false;
+async function runFloodJob({ since = 0, rid = 0, minUsers = 3, minCount = 6, timeoutMs } = {}) {
+  if (floodBusy) {
+    const err = new Error('弹幕潮重建正在进行');
+    err.code = 'FLOOD_BUSY';
+    throw err;
+  }
+  floodBusy = true;
+  const s = Number(since) || 0;
+  const limit = timeoutMs || (s ? 10 * 60 * 1000 : 15 * 60 * 1000);
+  try {
+    // 慢读在 worker 里；主线程只做最后的 DELETE + 36 行 INSERT（短事务，唯一写者）。
+    const r = await floodService.compute({
+      dbPath: store.path,
+      opts: { since: s, rid: Number(rid) || 0, minUsers: Number(minUsers) || 3, minCount: Number(minCount) || 6 },
+      timeoutMs: limit,
+    });
+    const w = store._applyFloodEvents(r);
+    return { ...r, ...w };
+  } finally {
+    floodBusy = false;
+  }
+}
+
 function autoFloods() {
   if (backfillBusy) {
     console.warn('[维护] 弹幕潮重建跳过：回填进行中');
@@ -451,18 +544,13 @@ function autoFloods() {
     console.warn('[维护] 弹幕潮重建跳过：上一轮未完成');
     return;
   }
-  floodBusy = true;
   const startedAt = Date.now();
-  // 慢读在 worker 里；主线程只做最后的 DELETE + 36 行 INSERT（短事务，唯一写者）。
-  floodService
-    .compute({ dbPath: store.path, opts: { since: Date.now() - 20 * 60000 } })
+  runFloodJob({ since: Date.now() - 20 * 60000 })
     .then((r) => {
-      const w = store._applyFloodEvents(r);
-      if (w.events) console.log(`[维护] 弹幕潮事件 ${w.events} 个（候选桶 ${r.candidates}）`);
+      if (r.events) console.log(`[维护] 弹幕潮事件 ${r.events} 个（候选桶 ${r.candidates}）`);
     })
     .catch((err) => console.warn(`[维护] 弹幕潮重建失败：${err.message}`))
     .finally(() => {
-      floodBusy = false;
       const ms = Date.now() - startedAt;
       if (ms >= 1000) console.log(`[维护] 弹幕潮重建耗时 ${ms}ms`);
     });
@@ -998,20 +1086,57 @@ async function sendCsvText(res, filename, text) {
 async function receiveFile(req, dest, limit = 512 * 1024 * 1024) {
   const out = fs.createWriteStream(dest);
   let size = 0;
+  let outError = null;
+  out.on('error', (err) => {
+    outError = err;
+  });
+  const waitDrain = () =>
+    new Promise((resolve, reject) => {
+      const cleanup = () => {
+        out.off('drain', onDrain);
+        out.off('error', onError);
+        out.off('close', onClose);
+      };
+      const onDrain = () => { cleanup(); resolve(); };
+      const onError = (err) => { cleanup(); reject(err); };
+      const onClose = () => { cleanup(); resolve(); };
+      out.on('drain', onDrain);
+      out.on('error', onError);
+      out.on('close', onClose);
+    });
+  const waitFinish = () =>
+    new Promise((resolve, reject) => {
+      const cleanup = () => {
+        out.off('finish', onFinish);
+        out.off('error', onError);
+        out.off('close', onClose);
+      };
+      const onFinish = () => { cleanup(); resolve(); };
+      const onError = (err) => { cleanup(); reject(err); };
+      const onClose = () => { cleanup(); resolve(); };
+      out.on('finish', onFinish);
+      out.on('error', onError);
+      out.on('close', onClose);
+      out.end();
+    });
   try {
     for await (const chunk of req) {
+      if (outError) throw outError;
       size += chunk.length;
       if (size > limit) {
-        req.destroy();
-        throw new Error('文件太大');
+        const err = new Error('文件太大');
+        err.code = 'FILE_TOO_LARGE';
+        throw err;
       }
-      if (!out.write(chunk)) await once(out, 'drain');
+      if (!out.write(chunk)) await waitDrain();
     }
-    out.end();
-    await once(out, 'finish');
+    if (outError) throw outError;
+    await waitFinish();
     return size;
   } catch (err) {
-    out.destroy();
+    try {
+      out.destroy();
+    } catch {}
     await fs.promises.rm(dest, { force: true }).catch(() => {});
     throw err;
   }
@@ -1087,6 +1212,114 @@ function serveStatic(req, res, pathname) {
 
 let apiReqSeq = 0;
 
+/** /api/gaps 带筛选时 coverage 要扫 messages：放进只读 worker，不在主线程算。 */
+// 默认最多 2 个并发 worker、排队 8 个、单请求 30 秒；env 仅用于本地回归测试。
+const COVERAGE_MAX_ACTIVE = Math.max(1, Number(process.env.DANMU_COVERAGE_MAX_ACTIVE) || 2);
+const COVERAGE_MAX_QUEUE = (() => {
+  const raw = process.env.DANMU_COVERAGE_MAX_QUEUE;
+  if (raw == null || raw === '') return 8;
+  const v = Number(raw);
+  return Number.isFinite(v) && v >= 0 ? Math.floor(v) : 8;
+})();
+const COVERAGE_TIMEOUT_MS = Math.max(100, Number(process.env.DANMU_COVERAGE_TIMEOUT_MS) || 30 * 1000);
+let coverageActive = 0;
+const coverageQueue = [];
+
+function coverageError(code, message) {
+  const err = new Error(message || code);
+  err.code = code;
+  return err;
+}
+
+function finishCoverageJob(job, err, coverage) {
+  if (job.settled) return;
+  job.settled = true;
+  if (job.timer) {
+    clearTimeout(job.timer);
+    job.timer = null;
+  }
+  const at = coverageQueue.indexOf(job);
+  if (at !== -1) coverageQueue.splice(at, 1);
+  if (job.worker) {
+    const w = job.worker;
+    try {
+      w.terminate();
+    } catch {
+      /* ignore */
+    }
+  }
+  pumpCoverageQueue();
+  if (err) job.reject(err);
+  else job.resolve(coverage);
+}
+
+function startCoverageJob(job) {
+  let w;
+  try {
+    w = new Worker(path.join(__dirname, 'coverage-worker.js'), {
+      workerData: { dbPath: store.path, rid: job.rid, from: job.from, to: job.to },
+    });
+  } catch (err) {
+    finishCoverageJob(job, coverageError('unavailable', err.message || 'coverage worker 失败'));
+    return;
+  }
+  coverageActive += 1;
+  job.worker = w;
+  job.startedAt = Date.now();
+  console.log(
+    `[缺口] coverage worker 启动 active=${coverageActive}/${COVERAGE_MAX_ACTIVE} queue=${coverageQueue.length}`
+  );
+  w.once('message', (msg) => {
+    if (msg && msg.ok) finishCoverageJob(job, null, msg.coverage);
+    else finishCoverageJob(job, coverageError('unavailable', (msg && msg.error) || 'coverage worker 失败'));
+  });
+  w.once('error', (err) => finishCoverageJob(job, coverageError('unavailable', err.message)));
+  w.once('exit', (code) => {
+    if (job.worker !== w) return;
+    job.worker = null;
+    // 超时只是不再等结果；同步 SQLite 查询的 worker 要等原生调用返回才真正退出。
+    // 槽位在 exit 时才释放，保证活跃（含僵死）worker 不超过上限。
+    coverageActive = Math.max(0, coverageActive - 1);
+    console.log(
+      `[缺口] coverage worker 结束 active=${coverageActive}/${COVERAGE_MAX_ACTIVE} queue=${coverageQueue.length} ms=${Date.now() - job.startedAt}`
+    );
+    if (!job.settled) finishCoverageJob(job, coverageError('unavailable', `coverage worker 提前退出（${code}）`));
+    pumpCoverageQueue();
+  });
+}
+
+function pumpCoverageQueue() {
+  while (coverageActive < COVERAGE_MAX_ACTIVE && coverageQueue.length) {
+    startCoverageJob(coverageQueue.shift());
+  }
+}
+
+function coverageInWorker({ rid = 0, from = 0, to = 0 } = {}) {
+  return new Promise((resolve, reject) => {
+    const mustQueue = coverageActive >= COVERAGE_MAX_ACTIVE;
+    if (mustQueue && coverageQueue.length >= COVERAGE_MAX_QUEUE) {
+      reject(coverageError('busy', 'coverage queue full'));
+      return;
+    }
+    const job = {
+      rid,
+      from,
+      to,
+      resolve,
+      reject,
+      settled: false,
+      worker: null,
+      timer: null,
+    };
+    job.timer = setTimeout(() => {
+      finishCoverageJob(job, coverageError('timeout', 'coverage worker timeout'));
+    }, COVERAGE_TIMEOUT_MS);
+    if (job.timer.unref) job.timer.unref();
+    if (mustQueue) coverageQueue.push(job);
+    else startCoverageJob(job);
+  });
+}
+
 async function handleApi(req, res, url) {
   const p = url.pathname.replace(/^\/api/, '') || '/';
   const q = url.searchParams;
@@ -1130,11 +1363,27 @@ async function handleApi(req, res, url) {
     const rid = Number(q.get('rid')) || 0;
     const from = Number(q.get('from')) || 0;
     const to = Number(q.get('to')) || 0;
+    // 无筛选且快照就绪时走 stats 快照，避免主线程全表 MIN/MAX/COUNT；
+    // 冷启动快照未就绪（pending）时不能返回 0 的空态，改让只读 worker 现算。
+    // 有筛选的 MIN/MAX/COUNT 条件各异，也交给 worker。worker 内 coverage 口径是 kind='chat'，
+    // stats 快照口径是全表；当前 messages 只有 chat 行，数值一致，语义差异记在交接文档。
+    const stats = statsService.get();
+    let coverage;
+    try {
+      coverage =
+        rid || from || to || !stats || stats.pending
+          ? await coverageInWorker({ rid, from, to })
+          : store.coverage({ known: stats });
+    } catch (err) {
+      const code = err && (err.code === 'busy' || err.code === 'timeout') ? err.code : 'unavailable';
+      console.log(`[缺口] coverage 失败：${err && err.message ? err.message : err}`);
+      return json(res, 503, { ok: false, code, error: COPY.GAPS[code] || COPY.GAPS.unavailable });
+    }
     return json(res, 200, {
       ok: true,
       gaps: store.listGaps({ rid, from, to, limit: Number(q.get('limit')) || 50 }),
       total: store.gapTotal({ rid, from, to }),
-      coverage: store.coverage({ rid, from, to }),
+      coverage,
     });
   }
 
@@ -1261,6 +1510,8 @@ async function handleApi(req, res, url) {
       } else {
         store.removeRoom(rid);
       }
+      statsService.dropRoom(rid);
+      afterWrite({ userIndex: q.get('forget') === '1' });
       return json(res, 200, { ok: true, removed, rooms: roomListFull() });
     }
     if (req.method === 'POST') {
@@ -1340,6 +1591,7 @@ async function handleApi(req, res, url) {
       if (err.code === 'AFFIX_BUSY') return json(res, 409, { ok: false, error: err.message });
       throw err;
     }
+    afterWrite({ userIndex: true, rooms: false });
     return json(res, 200, { ok: true, ...out, took: Date.now() - t0 });
   }
 
@@ -1481,26 +1733,47 @@ async function handleApi(req, res, url) {
     if (wantsFull && body.full !== 1) {
       return json(res, 400, { ok: false, error: '全量重建需要显式传 full=1' });
     }
-    const since = Number(body.since) || Date.now() - 7 * 86400000;
-    const r = store.rebuildFloods({
-      rid: Number(body.rid) || 0,
-      since,
-      minUsers: Number(body.minUsers) || 3,
-      minCount: Number(body.minCount) || 6,
-    });
-    console.log(`[维护] 重建弹幕潮：${r.events} 个事件 / ${r.candidates} 个候选桶`);
-    return json(res, 200, { ok: true, ...r });
+    if (!beginMaintenance('admin-floods')) {
+      return json(res, 409, { ok: false, error: maintenanceError() });
+    }
+    try {
+      const since = wantsFull
+        ? 0
+        : body.since !== undefined && body.since !== null && Number.isFinite(Number(body.since))
+          ? Number(body.since)
+          : Date.now() - 7 * 86400000;
+      const r = await runFloodJob({
+        rid: Number(body.rid) || 0,
+        since,
+        minUsers: Number(body.minUsers) || 3,
+        minCount: Number(body.minCount) || 6,
+      });
+      console.log(`[维护] 重建弹幕潮：${r.events} 个事件 / ${r.candidates} 个候选桶`);
+      return json(res, 200, { ok: true, ...r });
+    } catch (err) {
+      return json(res, err.code === 'FLOOD_BUSY' ? 409 : 500, { ok: false, error: err.message });
+    } finally {
+      endMaintenance();
+    }
   }
 
   // 手动回填 topic / stem
   if (p === '/admin/backfill' && req.method === 'POST') {
-    let total = 0;
-    for (;;) {
-      const n = store.backfillTopics(4000);
-      total += n;
-      if (n < 4000) break;
+    if (!beginMaintenance('admin-backfill')) {
+      return json(res, 409, { ok: false, error: maintenanceError() });
     }
-    return json(res, 200, { ok: true, updated: total });
+    try {
+      const r = await backfillDerived({ force: true, lockHeld: true });
+      if (!r.ok) {
+        return json(res, r.skipped === 'busy' ? 409 : 500, {
+          ok: false,
+          error: r.skipped === 'busy' ? '回填正在进行' : '回填失败',
+        });
+      }
+      return json(res, 200, { ok: true, updated: r.total || 0 });
+    } finally {
+      endMaintenance();
+    }
   }
 
   // 检索
@@ -1752,6 +2025,17 @@ async function handleApi(req, res, url) {
       prunePreviews.delete(String(body.token || ''));
       return json(res, 400, { ok: false, error: '预览已超过 10 分钟，请重新预览' });
     }
+    const matchDay = (v, day, ms) =>
+      v == null ||
+      String(v) === String(day) ||
+      (Number.isFinite(Number(v)) && Number(v) === Number(ms));
+    if (
+      !matchDay(body.from !== undefined ? body.from : body.fromDay, entry.fromDay, entry.from) ||
+      !matchDay(body.to !== undefined ? body.to : body.toDay, entry.toDay, entry.to) ||
+      (body.rid !== undefined && body.rid !== null && (Number(body.rid) || 0) !== (Number(entry.rid) || 0))
+    ) {
+      return json(res, 409, { ok: false, error: '提交的区间与预览不一致，请重新预览' });
+    }
     // 以 token 里的区间为准：预览时已经把「今天」封顶到点击时刻，
     // 执行时重新解析日期会又变成未来 23:59:59，导致 token 永远对不上。
     const r = {
@@ -1835,12 +2119,9 @@ async function handleApi(req, res, url) {
         },
       });
       if (out.removed > 0 || out.dupesRemoved > 0 || out.highlightsRemoved > 0) {
-        clearSearchCaches();
         store.metaSet('last_manual_prune_at', String(Date.now()));
+        afterWrite({ userIndex: true });
       }
-      store.invalidateStats();
-      statsService.refresh();
-      broadcast('stats', statsService.get());
       const ms = Date.now() - startedAt;
       console.log(
         `[清理] ${r.fromDay}..${r.toDay}${r.rid ? ' rid=' + r.rid : ''} 删除 ${out.removed} 条` +
@@ -1880,7 +2161,7 @@ async function handleApi(req, res, url) {
       store.metaSet('retentionDays', String(days));
       RETENTION_DAYS = days;
       const removed = days > 0 ? await store.prune(days) : 0;
-      if (removed > 0) clearSearchCaches();
+      if (removed > 0) afterWrite({ userIndex: true });
       if (days === 0) console.log('[维护] 已改为永久保留，不再自动清理');
       return json(res, 200, { ok: true, removed, retentionDays: days });
     } finally {
@@ -1987,11 +2268,14 @@ async function handleApi(req, res, url) {
     };
     let size = 0;
     try {
-      size = await receiveFile(req, tmp, 512 * 1024 * 1024);
+      size = await receiveFile(req, tmp, UPLOAD_LIMIT);
     } catch (err) {
       releaseMaintenance();
       fs.rm(tmp, { force: true }, () => {});
-      return json(res, err.message === '文件太大' ? 413 : 400, { ok: false, error: err.message });
+      return json(res, err.code === 'FILE_TOO_LARGE' || err.message === '文件太大' ? 413 : 400, {
+        ok: false,
+        error: err.message,
+      });
     }
     if (!size) {
       releaseMaintenance();
@@ -2004,29 +2288,19 @@ async function handleApi(req, res, url) {
         // 导入响应先返回；弹幕潮在后台从导入起始时间重算，避免请求线程一直等全表扫。
         deferFloods: true,
       });
-      store.invalidateStats();
-      statsService.refresh();
-      store.invalidateUserIndex();
-      clearSearchCaches();
-      broadcast('rooms', roomListFull());
-      broadcast('stats', statsService.get());
+      afterWrite({ userIndex: true });
       json(res, 200, { ok: true, ...out });
       if (out.floodPending) {
         releaseLock = false;
         setTimeout(() => {
-          try {
+          (async () => {
             broadcast('libprogress', { phase: 'recompute', step: 'floods' });
-            // 库包没带时间范围时 from=0；全量重建 1.6M 库要 4 分钟主线程冻结，
-            // 这里直接跳过，等下一轮增量（60 秒定时器）自己补。
-            if (!out.from) {
-              console.warn('[库包] 包内没有时间范围（from=0），跳过全量弹幕潮重建，留待下次增量');
+            // 没有新入库行就没有弹幕潮变化；有新增行时 from=0 表示全量，走 worker 不算阻塞。
+            if (!out.inserted) {
               broadcast('libprogress', { phase: 'done', inserted: out.inserted, dupes: out.dupes, floods: 0 });
-            } else {
-            const f = store.rebuildFloods({ since: out.from });
-            store.invalidateStats();
-      statsService.refresh();
-            clearSearchCaches();
-            broadcast('stats', statsService.get());
+              return;
+            }
+            const f = await runFloodJob({ since: out.from || 0 });
             broadcast('libprogress', {
               phase: 'done',
               inserted: out.inserted,
@@ -2036,13 +2310,14 @@ async function handleApi(req, res, url) {
               floods: f.events,
               floodPending: false,
             });
-            }
-          } catch (err) {
+          })()
+            .catch((err) => {
             console.warn(`[库包] 后台重算弹幕潮失败：${err.message}`);
             broadcast('libprogress', { phase: 'error', message: err.message });
-          } finally {
+          })
+            .finally(() => {
             releaseMaintenance();
-          }
+          });
         }, 100).unref?.();
       }
       return;
@@ -2065,7 +2340,12 @@ async function handleApi(req, res, url) {
   if (p === '/vod/preview' && req.method === 'GET') {
     const showId = vod.parseShowId(q.get('input') || '');
     if (!showId) return json(res, 400, { ok: false, error: '没认出录播 ID' });
-    const meta = await vod.fetchMeta(showId);
+    let meta;
+    try {
+      meta = await vod.fetchMeta(showId);
+    } catch (err) {
+      return json(res, 502, { ok: false, error: err.message });
+    }
     const cnt = await vod.fetchCount(showId);
     const done = store.getVodImport(showId);
     return json(res, 200, { ok: true, ...meta, count: cnt.ok ? cnt.count : null, error: cnt.ok ? null : cnt.msg, done });
@@ -2079,14 +2359,14 @@ async function handleApi(req, res, url) {
       force: !!body.force,
       onProgress: (x) => broadcast('vodprogress', x),
     });
-    if (result.ok) broadcast('stats', statsService.get());
+    if (result.ok) afterWrite({ userIndex: true, rooms: true });
     return json(res, result.ok ? 200 : 400, result);
   }
 
   const vodMatch = p.match(/^\/vod\/([A-Za-z0-9]+)$/);
   if (vodMatch && req.method === 'DELETE') {
     const removed = store.deleteVod(vodMatch[1]);
-    broadcast('stats', statsService.get());
+    if (removed) afterWrite({ userIndex: true });
     return json(res, 200, { ok: true, removed });
   }
 
@@ -2094,7 +2374,18 @@ async function handleApi(req, res, url) {
 }
 
 const server = http.createServer(async (req, res) => {
-  const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
+  let url;
+  try {
+    const base = new URL(`http://${req.headers.host || `localhost:${PORT}`}`);
+    if (!hostnameAllowed(base.hostname)) {
+      json(res, 403, { ok: false, error: 'host not allowed' });
+      return;
+    }
+    url = new URL(req.url, base);
+  } catch {
+    json(res, 400, { ok: false, error: 'bad request' });
+    return;
+  }
   watchdog.note(req.url);
   const reqT0 = Date.now();
   const reqPath = url.pathname;
@@ -2106,12 +2397,16 @@ const server = http.createServer(async (req, res) => {
     if (ms > 500 && reqPath.startsWith('/api/')) rawLog(`[慢请求] ${reqPath} ${ms}ms`);
   });
 
-  res.setHeader('access-control-allow-origin', '*');
-  res.setHeader('access-control-allow-headers', 'content-type');
-  res.setHeader('access-control-allow-methods', 'GET,POST,DELETE,OPTIONS');
   if (req.method === 'OPTIONS') {
     res.writeHead(204);
     return res.end();
+  }
+  if (reqPath.startsWith('/api/')) {
+    const guard = checkRequestOrigin(req);
+    if (!guard.ok) {
+      json(res, guard.status, { ok: false, error: guard.error });
+      return;
+    }
   }
 
   // SSE
@@ -2186,6 +2481,34 @@ server.on('error', (err) => {
   }
   throw err;
 });
+
+server.on('clientError', (err, socket) => {
+  if (socket.writable && !socket.destroyed) {
+    socket.end('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n');
+  } else {
+    socket.destroy();
+  }
+});
+
+/** 上次异常退出留下的库包临时文件：启动时清掉超过 6 小时的。 */
+function cleanupStaleImportTemps() {
+  let names = [];
+  try {
+    names = fs.readdirSync(os.tmpdir());
+  } catch {
+    return;
+  }
+  const now = Date.now();
+  for (const name of names) {
+    if (!name.startsWith('danmu-import-') || !name.endsWith('.db')) continue;
+    const full = path.join(os.tmpdir(), name);
+    try {
+      const st = fs.statSync(full);
+      if (st.isFile() && now - st.mtimeMs > 6 * 3600 * 1000) fs.rmSync(full, { force: true });
+    } catch {}
+  }
+}
+cleanupStaleImportTemps();
 
 /**
  * 打开系统默认浏览器。
@@ -2901,8 +3224,17 @@ server.listen(PORT, HOST, async () => {
   // 观测开关：DANMU_CKPT=0 时完全不 spawn（不是只打日志）。
   const ckptDisabled = process.env.DANMU_CKPT === '0';
   if (ckptDisabled) console.log('[维护] ckpt worker 已禁用（DANMU_CKPT=0）');
+  // 每 30 秒检查一次；主连接 total_changes() 没变 = 期间没有写入，不用 spawn worker。
+  let lastCkptChanges = null;
   const walTimer = ckptDisabled ? null : setInterval(() => {
     if (maintenanceBusy || floodBusy || statsService.isBusy() || ckptService.isBusy()) return;
+    let changes = null;
+    try {
+      changes = Number(store.db.prepare('SELECT total_changes() AS n').get().n) || 0;
+    } catch {
+      /* 读不到就照常检查，不让一次查询失败卡住回收 */
+    }
+    if (changes != null && lastCkptChanges === changes) return;
     ckptService
       .run({ dbPath: store.path })
       .then((out) => {
@@ -2911,6 +3243,9 @@ server.listen(PORT, HOST, async () => {
           return;
         }
         const r = out.result || {};
+        // 只有 WAL 全部回收（log===0）才算这一轮检查完成；被长读饿住（log>0）时
+        // 不记水位，下个 tick 会重试，不能因为写入停了就一直跳过。
+        if (changes != null && Number(r.log) === 0) lastCkptChanges = changes;
         const ms = Math.round(out.ms || 0);
         if (r.log > 0 || ms >= 500) {
           console.log(
@@ -2920,7 +3255,7 @@ server.listen(PORT, HOST, async () => {
         if (ms > 2000) console.warn(`[维护] wal checkpoint 偏慢 ${ms}ms（worker）`);
       })
       .catch((err) => console.warn(`[维护] wal checkpoint 失败：${err.message}`));
-  }, 10 * 1000);
+  }, 30 * 1000);
   walTimer?.unref?.();
   console.log('');
   console.log('  弹幕雷达 · 斗鱼弹幕统计工具');
@@ -3042,7 +3377,7 @@ function uiMonitor() {
   }
 }
 
-function shutdown(sig) {
+async function shutdown(sig) {
   if (closing) return;
   closing = true;
   // 用户主动退出（托盘/界面/信号）落标记，看门狗看到后暂停 10 分钟再接管。
@@ -3053,13 +3388,10 @@ function shutdown(sig) {
   } catch {
     /* ignore */
   }
-  try {
-    collector.stopAll();
-    collector.flush(); // 缓冲里最多还压着 800ms 的弹幕，退出前必须落盘
-  } catch {
-    /* ignore */
-  }
-  setTimeout(() => {
+  let finished = false;
+  const finish = () => {
+    if (finished) return;
+    finished = true;
     try {
       statsService.persist(true);
       statsService.stop();
@@ -3068,8 +3400,42 @@ function shutdown(sig) {
     } catch {
       /* ignore */
     }
+    try {
+      server.closeAllConnections?.();
+    } catch {
+      /* ignore */
+    }
     process.exit(0);
-  }, 300);
+  };
+  const hardTimer = setTimeout(finish, 5000);
+  if (hardTimer.unref) hardTimer.unref();
+  try {
+    server.close();
+    server.closeIdleConnections?.();
+  } catch {
+    /* ignore */
+  }
+  // 先通知 SSE 客户端断开，避免 close 一直等长连接
+  for (const res of [...clients]) {
+    try {
+      res.end();
+    } catch {
+      /* ignore */
+    }
+  }
+  try {
+    collector.stopAll();
+    collector.flush(); // 缓冲里最多还压着 800ms 的弹幕，退出前必须落盘
+  } catch {
+    /* ignore */
+  }
+  // 等在途 API 请求收尾（最多 3 秒）；超时由上面的 5 秒兜底强制退出。
+  const deadline = Date.now() + 3000;
+  while (inflight.size > 0 && Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  clearTimeout(hardTimer);
+  finish();
 }
 process.on('SIGINT', () => shutdown('SIGINT'));
 process.on('SIGTERM', () => shutdown('SIGTERM'));

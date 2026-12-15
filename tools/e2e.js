@@ -34,6 +34,13 @@ async function post(path, body) {
   });
 }
 
+async function del(path) {
+  return j(path, {
+    method: 'DELETE',
+    headers: { 'content-type': 'application/json' },
+  });
+}
+
 (async () => {
   const stats = await j('/api/stats');
   check('GET /api/stats', stats.status === 200 && stats.data.ok, `total=${stats.data.total} users=${stats.data.users}`);
@@ -122,7 +129,7 @@ async function post(path, body) {
       body: JSON.stringify({ rid: 0, stem: pSample.stem || pSample.phrase, txt: pSample.phrase }),
     });
     check('收藏时 rid=0 会被补成真实房间', fv.data.ok && Number(fv.data.rid) > 0, `rid=${fv.data.rid}`);
-    if (fv.data.id) await fetch(BASE + '/api/favorites/' + fv.data.id, { method: 'DELETE' });
+    if (fv.data.id) await del('/api/favorites/' + fv.data.id);
   }
 
   const af = await j('/api/affixes');
@@ -246,7 +253,7 @@ async function post(path, body) {
     !!got && Number.isFinite(Number(got.plusOne)) && Number(got.plusOne) === Math.max(0, Number(got.hits) - 1),
     got ? `plusOne=${got.plusOne} hits=${got.hits}` : '没查到'
   );
-  const favDel = await j(`/api/favorites/${favAdd.data.id}`, { method: 'DELETE' });
+  const favDel = await del(`/api/favorites/${favAdd.data.id}`);
   check('DELETE /api/favorites/:id 能取消', favDel.status === 200 && favDel.data.removed === true);
 
   const bad = await j('/api/nope');
@@ -345,7 +352,7 @@ async function post(path, body) {
     `mine@${mine} special=${itemsSp[mine] && itemsSp[mine].special} 首个普通@${firstPlain}`
   );
 
-  await fetch(BASE + '/api/follows/' + encodeURIComponent(favUid), { method: 'DELETE' });
+  await del('/api/follows/' + encodeURIComponent(favUid));
   const flist2 = await (await fetch(BASE + '/api/follows')).json();
   check(
     '取关后从列表消失',

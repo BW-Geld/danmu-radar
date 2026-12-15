@@ -3017,11 +3017,28 @@ $('#set-shutdown').addEventListener('click', async () => {
 // 而且和「宽限期」重复确认。改成关窗口直接放行，靠宽限期 + 顶部常驻提示兜底。
 
 // ------------------------------------------------------------ 按日期清理
-const pruneUI = { pv: null, running: false, cancelRequested: false };
+const pruneUI = { pv: null, running: false, cancelRequested: false, previewKey: '', previewSeq: 0 };
 
 function ymd(d) {
   const p = (x) => String(x).padStart(2, '0');
   return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
+}
+
+function pruneKey() {
+  return `${$('#prune-from')?.value || ''}|${$('#prune-to')?.value || ''}|${$('#prune-rid')?.value || ''}`;
+}
+
+function pruneRoomLabel(rid) {
+  if (!rid) return COPY.MAINT.allRooms;
+  const r = (state.rooms || []).find((x) => Number(x.rid) === Number(rid));
+  return r ? `${r.name || r.rid}（#${r.rid}）` : `#${rid}`;
+}
+
+function invalidatePrunePreview() {
+  pruneUI.pv = null;
+  pruneUI.previewKey = '';
+  pruneUI.previewSeq += 1;
+  if (!pruneUI.running) clearPrunePanel();
 }
 
 function fillPruneRooms() {
@@ -3034,6 +3051,12 @@ function fillPruneRooms() {
     sel.append(new Option(`${r.name || r.rid}（#${r.rid}）`, String(r.rid)));
   }
   if ([...sel.options].some((o) => o.value === old)) sel.value = old;
+  else if (old) sel.value = '';
+  if (sel.value !== old) {
+    pruneUI.pv = null;
+    pruneUI.previewKey = '';
+    pruneUI.previewSeq += 1;
+  }
 }
 
 function initPruneUI() {
@@ -3057,6 +3080,13 @@ function initPruneUI() {
     if (first) rid.append(first);
   }
   fillPruneRooms();
+  for (const id of ['#prune-from', '#prune-to', '#prune-rid']) {
+    const el = $(id);
+    if (!el || el.dataset.pruneBound === '1') continue;
+    el.dataset.pruneBound = '1';
+    el.addEventListener('change', invalidatePrunePreview);
+    if (el.tagName === 'INPUT') el.addEventListener('input', invalidatePrunePreview);
+  }
 }
 
 function clearPrunePanel() {
@@ -3089,6 +3119,17 @@ function renderPrunePreview(d) {
       `${COPY.fill(COPY.MAINT.days, { n: fmtNum(d.days.length) })} · ${COPY.fill(COPY.MAINT.size, {
         size: fmtBytes(d.sizeEstimate || 0),
       })}`
+    )
+  );
+  sum.append(
+    h(
+      'div',
+      'prune-range',
+      COPY.fill(COPY.MAINT.rangeLabel, {
+        from: d.fromDay || '',
+        to: d.toDay || '',
+        room: pruneRoomLabel(d.rid),
+      })
     )
   );
   panel.append(sum);
@@ -3131,6 +3172,11 @@ async function previewPrune() {
     toast(COPY.MAINT.selectDates, true);
     return;
   }
+  const key = pruneKey();
+  const seq = ++pruneUI.previewSeq;
+  pruneUI.pv = null;
+  pruneUI.previewKey = '';
+  clearPrunePanel();
   const btn = $('#prune-preview');
   const old = btn.textContent;
   btn.disabled = true;
@@ -3139,10 +3185,12 @@ async function previewPrune() {
     const d = await api(
       `/api/prune/preview?from=${encodeURIComponent(from)}&to=${encodeURIComponent(to)}&rid=${encodeURIComponent(rid)}`
     );
+    if (seq !== pruneUI.previewSeq || key !== pruneKey()) return;
     pruneUI.pv = d;
+    pruneUI.previewKey = key;
     renderPrunePreview(d);
   } catch (err) {
-    toast(err.message, true);
+    if (seq === pruneUI.previewSeq) toast(err.message, true);
   } finally {
     btn.disabled = false;
     btn.textContent = old;
@@ -3152,7 +3200,20 @@ async function previewPrune() {
 async function runPrune() {
   const d = pruneUI.pv;
   if (!d || !d.total) return;
-  if (!confirm(COPY.fill(COPY.MAINT.confirmText, { n: fmtNum(d.total) }))) return;
+  const key = pruneKey();
+  if (!pruneUI.previewKey || key !== pruneUI.previewKey || key !== `${d.fromDay || ''}|${d.toDay || ''}|${d.rid || ''}`) {
+    invalidatePrunePreview();
+    toast(COPY.MAINT.previewStale, true);
+    return;
+  }
+  const roomLabel = pruneRoomLabel(d.rid);
+  const confirmText = COPY.fill(COPY.MAINT.confirmText, {
+    n: fmtNum(d.total),
+    from: d.fromDay,
+    to: d.toDay,
+    room: roomLabel,
+  });
+  if (!confirm(confirmText)) return;
   pruneUI.running = true;
   pruneUI.cancelRequested = false;
   const cancelBtn = $('#prune-cancel');

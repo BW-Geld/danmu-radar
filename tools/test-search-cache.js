@@ -65,7 +65,11 @@ ok('三路计数与三次 countByTerms 一致', () => {
 const totals = store.userTotals(2);
 ok('coverage 带 known 与全表统计结果一致', () => {
   const a = store.coverage({ from: Number(totals.first), to: Number(totals.last) });
-  const b = store.coverage({ from: Number(totals.first), to: Number(totals.last), known: totals });
+  const b = store.coverage({
+    from: Number(totals.first),
+    to: Number(totals.last),
+    known: { chatFirst: totals.first, chatLast: totals.last, chatTotal: totals.total },
+  });
   assert.strictEqual(b.first, a.first);
   assert.strictEqual(b.last, a.last);
   assert.strictEqual(b.messages, a.messages);

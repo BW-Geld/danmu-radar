@@ -119,7 +119,9 @@
       backup: '删除前备份数据库',
       backupHint: '删除量超过 5 万条时默认备份，备份文件在 .dbbackup',
       confirm: '确认删除这些弹幕',
-      confirmText: '确认删除 {n} 条弹幕？此操作不可恢复。',
+      rangeLabel: '{from} ~ {to} · {room}',
+      confirmText: '确认删除 {from} ~ {to}（{room}）共 {n} 条弹幕？此操作不可恢复。',
+      previewStale: '日期或房间已变化，请重新预览',
       toNow: '含今天：只清理到 {time} 为止，之后新到的弹幕不会删',
       cancel: '取消',
       removing: '正在删除…已删 {n} 条',
@@ -149,6 +151,13 @@
       cooccurFew: '命中太少，暂无法挖掘强相关词',
       cooccurTooFewHits: '命中不足 5 条，暂不做强相关扩展',
       cooccurDropped: '已剔除 {n} 个高频常见短语，避免把抽奖口播算进结果',
+    },
+
+    /** /api/gaps 的 coverage worker 繁忙/超时提示（503） */
+    GAPS: {
+      busy: '缺口统计繁忙，请稍后重试',
+      timeout: '缺口统计超时（已等待 30 秒），请稍后重试',
+      unavailable: '缺口统计暂不可用，请稍后重试',
     },
 
     /** 填 {key} 占位符；缺失的键原样保留，方便测试发现漏填 */

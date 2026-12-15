@@ -2,6 +2,7 @@
 
 const fs = require('node:fs');
 const path = require('node:path');
+const crypto = require('node:crypto');
 
 /** 当前实例实际使用的数据目录；临时实例（DANMU_DB）会落到自己的目录。 */
 function dataDir() {
@@ -32,11 +33,13 @@ function acquireStartupLock() {
     return { file, dir, release() {} };
   }
 
+  const nonce = crypto.randomBytes(12).toString('hex');
   const payload = JSON.stringify({
     pid: process.pid,
     ppid: process.ppid,
     at: Date.now(),
     argv: process.argv.slice(2),
+    nonce,
   });
 
   for (let attempt = 0; attempt < 2; attempt += 1) {
@@ -52,7 +55,8 @@ function acquireStartupLock() {
         dir,
         release() {
           try {
-            fs.rmSync(file, { force: true });
+            const cur = JSON.parse(fs.readFileSync(file, 'utf8'));
+            if (cur && cur.pid === process.pid && cur.nonce === nonce) fs.rmSync(file, { force: true });
           } catch {
             /* ignore */
           }
@@ -68,8 +72,9 @@ function acquireStartupLock() {
       } catch {
         /* 旧锁损坏，按过期处理 */
       }
-      const age = old && Number(old.at) ? Date.now() - Number(old.at) : Infinity;
-      if (old && old.pid && old.pid !== process.pid && pidAlive(old.pid) && age < 10 * 60 * 1000) {
+      // 不按锁的年龄判过期：超过 10 分钟的活实例仍然是活实例，不能把它的锁删掉。
+      // 只有 pid 确实不在了（或锁文件损坏）才清掉陈旧锁。
+      if (old && old.pid && old.pid !== process.pid && pidAlive(old.pid)) {
         console.error(
           `[启动] 已有实例 pid=${old.pid}（启动于 ${new Date(Number(old.at) || 0).toISOString()}），本次退出`
         );
